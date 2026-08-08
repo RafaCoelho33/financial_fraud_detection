@@ -1,0 +1,25 @@
+{
+  "transaction_id": "tx_2026_full_test",
+  "user_id": "usr_99812",
+  "amount": 890.50,
+  "currency": "BRL",
+  "timestamp": "2026-08-07T18:45:00Z",
+  "merchant": {
+    "id": "merch_magazinestore",
+    "category_code": 5311
+  },
+  "device": {
+    "ip_address": "177.138.45.12",
+    "device_id": "dev_android_s22",
+    "location": {
+      "latitude": -19.9167,
+      "longitude": -43.9345,
+      "city": "Belo Horizonte",
+      "country": "BR"
+    }
+  },
+  "payment": {
+    "method": "credit_card",
+    "card_number": "4111 2222 3333 4444"
+  }
+}

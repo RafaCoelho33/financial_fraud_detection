@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException, status
 from pydantic import ValidationError
 from .schemas.transaction import TransactionSchema
+from .services.sqs import send_transaction_to_queue
 
 app = FastAPI(
     title="Fraud Detection Ingestion API",
@@ -17,13 +18,13 @@ def health_check():
 async def receive_transaction(body: dict):
     try:
         transaction = TransactionSchema(**body)
-        #simulando criação adequada do obejto e push para o SQS
+        message_id = send_transaction_to_queue(transaction.model_dump(mode='json'))
         
-        print(f"Transação recebida com sucesso: {transaction.transaction_id} - Usuário: {transaction.user_id}")
+        print(f"Transação recebida com sucesso: {message_id} - Usuário: {transaction.user_id}")
         
         return {
             "message": "Transação recebida e enviada para análise.",
-            "transaction_id": transaction.transaction_id,
+            "message_id": message_id,
             "status": "PROCESSING"
         }
         
