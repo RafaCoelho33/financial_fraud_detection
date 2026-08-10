@@ -33,12 +33,13 @@ def get_queue_url() -> str:
             time.sleep(2)
 
 def process_transaction(transaction: dict):
-    """Aplica as regras de deteção de fraude usando Redis."""
     card_number = transaction.get("card_number")
     amount = transaction.get("amount")
     
     redis_key = f"tx_count:{card_number}"
     current_count = redis_client.incr(redis_key)
+    
+    #TODO Card number not being pulled
     
     if current_count == 1:
         redis_client.expire(redis_key, 60)
@@ -56,6 +57,7 @@ def start_worker():
     print(f"🚀 Worker iniciado! A escutar a fila: {QUEUE_NAME}...\n")
     
     while True:
+        print("💓 Worker vivo: A procurar novas mensagens no SQS...")
         try:
             response = sqs.receive_message(
                 QueueUrl=queue_url,

@@ -25,6 +25,8 @@ def send_transaction_to_queue(transaction_data: dict) -> str:
     """Publica os dados da transação como JSON na fila do SQS."""
     queue_url = get_or_create_queue()
     
+    print(">>> Tentando enviar para o SQS")
+    
     response = sqs_client.send_message(
         QueueUrl=queue_url,
         MessageBody=json.dumps(transaction_data, default=str) 

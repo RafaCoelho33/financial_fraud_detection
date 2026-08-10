@@ -22,18 +22,13 @@ services:
 
   api:
     build:
-      context: .
-      dockerfile: Dockerfile.api
+      context: .                          
+      dockerfile: docker/Dockerfile.api   
     container_name: fraud_api
     ports:
       - "8000:8000"
-    environment:
-      - REDIS_HOST=redis       
-      - REDIS_PORT=6379
-      - AWS_ENDPOINT_URL=http://localstack:4566
-      - AWS_DEFAULT_REGION=us-east-1
-      - AWS_ACCESS_KEY_ID=test
-      - AWS_SECRET_ACCESS_KEY=test
+    env_file:
+      - .env                              
     volumes:
       - ./app:/app/app
     depends_on:
@@ -45,18 +40,11 @@ services:
   worker:
     build:
       context: .
-      dockerfile: Dockerfile.api
+      dockerfile: docker/Dockerfile.worker
     container_name: fraud_worker
-    command: python -m app.worker.consumer
-    environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - AWS_ENDPOINT_URL=http://localstack:4566
-      - AWS_DEFAULT_REGION=us-east-1
-      - AWS_ACCESS_KEY_ID=test
-      - AWS_SECRET_ACCESS_KEY=test
-    volumes:
-      - ./app:/app/app
+    env_file:
+      - .env
+    # Sem a linha de 'volumes', o worker agora usa o código empacotado na imagem!
     depends_on:
       redis:
         condition: service_healthy
