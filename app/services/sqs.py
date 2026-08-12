@@ -1,35 +1,42 @@
-import os
 import json
-import boto3
+import logging
+from typing import Optional
+from app.core.aws import get_sqs_client
+from app.core.config import settings
 
-AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL", "http://localstack:4566")
-AWS_REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+logger = logging.getLogger(__name__)
 
-sqs_client = boto3.client(
-    "sqs",
-    endpoint_url=AWS_ENDPOINT_URL,
-    region_name=AWS_REGION,
-    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID", "test"),
-    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY", "test"),
-)
-
-
-QUEUE_NAME = "financial-transactions-queue"
+_cached_queue_url: Optional[str] = None
 
 def get_or_create_queue() -> str:
-    """Garante que a fila existe e retorna a sua URL."""
-    response = sqs_client.create_queue(QueueName=QUEUE_NAME)
-    return response["QueueUrl"]
+    """Obtém a URL da fila SQS e armazena em cache global (Warm Starts no Lambda)."""
+    global _cached_queue_url
+    if _cached_queue_url:
+        return _cached_queue_url
+        
+    sqs_client = get_sqs_client()
+    queue_name = settings.SQS_QUEUE_NAME
+    
+    try:
+        response = sqs_client.get_queue_url(QueueName=queue_name)
+        _cached_queue_url = response["QueueUrl"]
+    except Exception:
+        logger.info(f"Criando fila SQS '{queue_name}'...")
+        response = sqs_client.create_queue(QueueName=queue_name)
+        _cached_queue_url = response["QueueUrl"]
+        
+    return _cached_queue_url
 
 def send_transaction_to_queue(transaction_data: dict) -> str:
-    """Publica os dados da transação como JSON na fila do SQS."""
+    """Publica os dados da transação como JSON na fila do SQS de forma síncrona."""
+    sqs_client = get_sqs_client()
     queue_url = get_or_create_queue()
     
-    print(">>> Tentando enviar para o SQS")
+    logger.info("Enviando transação para a fila SQS...")
     
     response = sqs_client.send_message(
         QueueUrl=queue_url,
-        MessageBody=json.dumps(transaction_data, default=str) 
+        MessageBody=json.dumps(transaction_data, default=str)
     )
     
     return response.get("MessageId")
