@@ -3,6 +3,7 @@ from fastapi import FastAPI, HTTPException, status
 from pydantic import ValidationError
 from app.schemas.transaction import TransactionSchema
 from app.services.sqs import send_transaction_to_queue
+from app.db.session import check_db_connection
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -15,7 +16,13 @@ app = FastAPI(
 
 @app.get("/health", status_code=status.HTTP_200_OK)
 def health_check():
-    return {"status": "healthy"}
+    db_healthy = check_db_connection()
+    return {
+        "status": "healthy" if db_healthy else "degraded",
+        "services": {
+            "database": "connected" if db_healthy else "disconnected"
+        }
+    }
 
 @app.post("/v1/transaction", status_code=status.HTTP_202_ACCEPTED)
 def receive_transaction(body: dict):

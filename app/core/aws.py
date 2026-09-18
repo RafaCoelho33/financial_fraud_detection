@@ -34,3 +34,6 @@ def get_sqs_client():
 
 def get_ssm_client():
     return AWSClientFactory.get_client("ssm")
+
+def get_rds_client():
+    return AWSClientFactory.get_client("rds")
