@@ -3,7 +3,7 @@ from fastapi import FastAPI, HTTPException, status
 from pydantic import ValidationError
 from app.schemas.transaction import TransactionSchema
 from app.services.sqs import send_transaction_to_queue
-from app.db.session import check_db_connection
+from app.db.connection import check_db_connection
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

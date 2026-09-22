@@ -1,7 +1,8 @@
-from pydantic import BaseModel, Field, IPvAnyAddress, model_validator
+import uuid
+import hashlib
 from datetime import datetime
 from typing import Optional
-import hashlib
+from pydantic import BaseModel, Field, IPvAnyAddress, model_validator
 
 class MerchantSchema(BaseModel):
     id: str
@@ -28,13 +29,11 @@ class PaymentSchema(BaseModel):
         if self.card_number:
             clean_number = self.card_number.replace(" ", "").replace("-", "")
             self.card_hash = hashlib.sha256(clean_number.encode("utf-8")).hexdigest()
-            
             self.card_number = f"****{clean_number[-4:]}"
-            
         return self
 
 class TransactionSchema(BaseModel):
-    transaction_id: str
+    transaction_id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()))
     user_id: str
     amount: float = Field(..., gt=0.0, description="O valor deve ser maior que zero")
     currency: str = "BRL"
@@ -42,3 +41,14 @@ class TransactionSchema(BaseModel):
     merchant: MerchantSchema
     payment: PaymentSchema
     device: DeviceSchema
+
+    @model_validator(mode="after")
+    def validate_or_generate_uuid(self) -> "TransactionSchema":
+        if not self.transaction_id:
+            self.transaction_id = str(uuid.uuid4())
+        else:
+            try:
+                uuid.UUID(str(self.transaction_id))
+            except (ValueError, AttributeError):
+                self.transaction_id = str(uuid.uuid4())
+        return self
