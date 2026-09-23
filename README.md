@@ -24,46 +24,55 @@ Este projeto implementa uma solução corporativa completa para resolver esses d
 
 ---
 
-## 2. Arquitetura do Sistema
+## 2. Arquitetura do Sistema e Fluxo Completo
 
-O fluxo de dados segue o padrão **Event-Driven Architecture (EDA)** com separação estrita de responsabilidades:
+O sistema opera sob o padrão **Event-Driven Architecture (EDA)**, desacoplando a ingestão de borda da avaliação analítica em tempo real e garantindo persistência durável:
 
-```mermaid
-flowchart TD
-    subgraph Ingestion_Layer["Camada de Ingestao"]
-        Client["Terminal POS / E-commerce"] -->|POST /v1/transaction| API["FastAPI Ingestion Service"]
-        API -->|Validacao & Sanitizacao| Schema["Pydantic V2
-(SHA-256 Card Hash & PAN Masking)"]
-        Schema -->|Publicacao Sincrona| SQS["AWS SQS
-(financial-transactions-queue)"]
-        API -.->|HTTP 202 Accepted| Client
-    end
+```text
+┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                               FLUXO COMPLETO DA APLICAÇÃO (END-TO-END)                                  │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-    subgraph Messaging_Layer["Camada de Mensageria & Resiliencia"]
-        SQS -->|Redrive Policy: 3 Retentativas| DLQ["AWS SQS DLQ
-(financial-transactions-queue-dlq)"]
-    end
-
-    subgraph Processing_Layer["Motor Analitico & Deteccao"]
-        SQS -->|Consumo Assincrono / Long Polling| Worker["Fraud Detection Worker"]
-        
-        Worker -->|Regra 0: Fail-Fast Check| R0{"Blacklist no Redis?"}
-        R0 -- Sim --> Rejeita["Alerta de Fraude: Cartao em Blacklist"]
-        R0 -- Nao --> R1{"Frequencia > 3/min?"}
-        
-        R1 -- Sim --> FreqFraud["Alerta: Card Testing Detectado"]
-        R1 -- Nao --> R2{"Velocidade > 1000 km/h?"}
-        
-        Worker <-->|Cache Coordenadas / INCR Frequencia| Redis[("Redis 7 (In-Memory)")]
-        R2 -- Sim --> GeoFraud["Alerta: Viagem Impossivel (Haversine)"]
-        R2 -- Nao --> Aprovada["Transacao Aprovada"]
-    end
-
-    subgraph Persistence_Layer["Persistencia Duravel (ACID)"]
-        Worker -->|Padrão DAO / ThreadedConnectionPool| Postgres[("PostgreSQL 15 (RDS Privado)")]
-        Postgres --- Tables["Tabelas: users & transactions
-Indice Composto: idx_transactions_card_timestamp"]
-    end
+  [ 1. CLIENTE / ORIGEM ]
+       │
+       │  POST /v1/transaction (JSON: PAN, valor, merchant, coordenadas, timestamp)
+       ▼
+  [ 2. API DE INGESTÃO (FastAPI) ]
+       │  - Validação estrita de contrato via Pydantic V2
+       │  - Sanitização de dados: Mascaramento do PAN (****1234) e Hashing SHA-256
+       │  - Publicação síncrona da mensagem na fila
+       │
+       ├───────────────────────────────────────────────┐
+       │ (HTTP 202 Accepted em < 50ms)                 │ (Disparo Assíncrono)
+       ▼                                               ▼
+  [ Terminal / E-commerce ]                 [ 3. FILA DISTRIBUÍDA (AWS SQS) ]
+  (Requisição liberada com sucesso)                    │
+                                                       ├─── (Falha após 3 retentativas) ───► [ AWS SQS DLQ ]
+                                                       │                                     (Retenção 14 dias p/ auditoria)
+                                                       │ (Long Polling / Consumo Contínuo)
+                                                       ▼
+                                            [ 4. WORKER DE DETECÇÃO ]
+                                                       │
+                                                       ▼
+                                            [ 5. MOTOR ANALÍTICO (Redis 7 - Em Memória) ]
+                                                       │
+                                                       ├──► Regra 0: Blacklist Instantânea?
+                                                       │    └─ [SIM] ──► [ ALERTA: Cartão Bloqueado ]
+                                                       │
+                                                       ├──► Regra 1: Card Testing (Frequência > 3/min)?
+                                                       │    └─ [SIM] ──► [ ALERTA: Fraude de Alta Frequência ]
+                                                       │
+                                                       └──► Regra 2: Viagem Impossível (Fórmula de Haversine)?
+                                                            ├─ Coordenadas da última transação no cache (TTL 24h)
+                                                            ├─ Velocidade calculada > 1000 km/h ou colisão sub-10s
+                                                            └─ [SIM] ──► [ ALERTA: Viagem Impossível ]
+                                                       │
+                                                       │ (Transação Avaliada e Aprovada / Rejeitada)
+                                                       ▼
+                                            [ 6. PERSISTÊNCIA DURÁVEL (PostgreSQL 15 - ACID) ]
+                                               - Pool thread-safe (ThreadedConnectionPool) & Padrão DAO
+                                               - Inserção na tabela 'transactions'
+                                               - Atualização de histórico para auditoria e conformidade
 ```
 
 ---
@@ -71,29 +80,6 @@ Indice Composto: idx_transactions_card_timestamp"]
 ## 3. Topologia de Rede e Seguranca Zero Trust
 
 Para proteger os dados financeiros em nuvem, a infraestrutura adota a política de **Defesa em Profundidade**:
-
-```mermaid
-graph TD
-    subgraph Internet["Internet Publica"]
-        Dev["Operador / DBA Autorizado
-(IP Publico Whitelistado)"]
-    end
-
-    subgraph AWS_VPC["Amazon Virtual Private Cloud (VPC)"]
-        subgraph Public_Subnet["Sub-rede Publica"]
-            EC2["Servidor Bastiao / EC2 Gateway
-(App-SG: Ingress SSH Porta 22 apenas do IP Autorizado)"]
-        end
-
-        subgraph Private_Subnet["Sub-rede Privada (Sem Acesso a Internet)"]
-            RDS["Amazon RDS PostgreSQL 15
-(DB-SG: Ingress TCP 5432 unicamente a partir de App-SG)"]
-        end
-    end
-
-    Dev -- "Tunel SSH (Porta 22 / Chave .pem)" --> EC2
-    EC2 -- "Trafego Interno VPC (TCP 5432)" --> RDS
-```
 
 ### Pilares de Seguranca Aplicados:
 * **Banco 100% Inacessivel pela Internet**: O Amazon RDS reside exclusivamente na sub-rede privada, sem endereço IP público nem gateway direto.
@@ -194,7 +180,7 @@ CREATE INDEX IF NOT EXISTS idx_transactions_card_timestamp ON transactions (card
 | **Linguagem** | Python 3.11 | Core de desenvolvimento da API e Worker com tipagem estrita |
 | **API Framework** | FastAPI + Uvicorn | Endpoints assíncronos de alta performance e documentação OpenAPI nativa |
 | **Validacao de Dados** | Pydantic V2 | Serialização estrita, mascaramento de cartão e validação de contratos |
-| **Mensageria em Nuvem** | AWS SQS & DLQ | Buffer de mensagens assíncronas e garantia de desacoplamento elástico |
+| **Filas de Mensagens** | AWS SQS & DLQ | Buffer de mensagens assíncronas e garantia de desacoplamento elástico |
 | **Cache em Memoria** | Redis 7 (Alpine) | Blacklist de fail-fast, contadores de frequência e coordenadas geográficas |
 | **Banco de Dados** | PostgreSQL 15 | Banco relacional durável com suporte nativo a UUIDs e JSONB |
 | **Driver de Banco** | Psycopg2 (Nativo) | Pool thread-safe de alta performance com padrão DAO |
@@ -214,7 +200,7 @@ CREATE INDEX IF NOT EXISTS idx_transactions_card_timestamp ON transactions (card
 ### Passo 1: Clonar o Repositório e Configurar o Ambiente
 ```bash
 # Clone o repositorio
-git clone https://github.com/seu-usuario/financial_fraud_detection.git
+git clone https://github.com/RafaCoelho33/financial_fraud_detection.git
 cd financial_fraud_detection
 
 # Configure o arquivo de variaveis de desenvolvimento
@@ -361,8 +347,7 @@ financial_fraud_detection/
 
 ## 11. Autor & Contato
 
-Desenvolvido como projeto de engenharia de software de alta performance, focado em microsserviços, mensageria distribuída e segurança de dados financeiros.
+Desenvolvido como projeto de engenharia de software de alta performance, focado em microsserviços, filas distribuídas de mensagens e segurança de dados financeiros.
 
-* **GitHub**: [@seu-usuario](https://github.com/seu-usuario)
-* **LinkedIn**: [Seu Perfil no LinkedIn](https://www.linkedin.com/in/seu-perfil/)
-* **E-mail**: seu-email@dominio.com
+* **GitHub**: [@RafaCoelho33](https://github.com/RafaCoelho33)
+* **LinkedIn**: [Rafael Coelho](https://www.linkedin.com/in/rafael-coelho-15383a241)
