@@ -67,7 +67,7 @@ def check_impossible_travel(
         # Se estiverem a mais de 1 km no mesmo intervalo de segundos, é impossível
         if distance_km > 1.0:
             logger.warning(
-                f"🚨 Viagem Impossível: {distance_km} km em {delta_seconds:.1f}s (Locais simultâneos)"
+                f"[FRAUD_DETECTED] Viagem impossível detectada: {distance_km} km em {delta_seconds:.1f}s (locais simultâneos)"
             )
             return True, distance_km, float("inf")
         return False, distance_km, 0.0
@@ -77,11 +77,11 @@ def check_impossible_travel(
     is_impossible = speed_kmh > max_kmh
     if is_impossible:
         logger.warning(
-            f"🚨 Viagem Impossível: {distance_km} km em {delta_hours:.2f}h. Velocidade: {speed_kmh} km/h (Limite: {max_kmh} km/h)"
+            f"[FRAUD_DETECTED] Viagem impossível detectada: {distance_km} km em {delta_hours:.2f}h (velocidade: {speed_kmh} km/h, limite: {max_kmh} km/h)"
         )
     else:
         logger.info(
-            f"📍 Deslocamento viável: {distance_km} km em {delta_hours:.2f}h ({speed_kmh} km/h)"
+            f"Deslocamento viável: {distance_km} km em {delta_hours:.2f}h ({speed_kmh} km/h)"
         )
         
     return is_impossible, distance_km, speed_kmh

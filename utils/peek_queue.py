@@ -26,7 +26,7 @@ try:
     visible = attrs.get("ApproximateNumberOfMessages", "0")
     not_visible = attrs.get("ApproximateNumberOfMessagesNotVisible", "0")
     
-    print("📊 Estado do SQS no LocalStack:")
+    print("Estado do SQS no LocalStack:")
     print(f"   • Mensagens disponíveis para leitura: {visible}")
     print(f"   • Mensagens invisíveis (em tempo de espera): {not_visible}\n")
 
@@ -42,12 +42,12 @@ try:
 
     if not messages:
         if int(not_visible) > 0:
-            print("⏳ A mensagem está na fila, mas está INVISÍVEL no momento.")
+            print("Mensagem na fila, porém invisível no momento (Visibility Timeout ativo).")
             print("   Aguarde 30 segundos até o Visibility Timeout expirar e rode o script novamente.")
         else:
-            print("⚠️ Nenhuma mensagem encontrada.")
+            print("Nenhuma mensagem encontrada na fila.")
     else:
-        print(f"📦 {len(messages)} mensagem(ns) capturada(s):\n")
+        print(f"{len(messages)} mensagem(ns) capturada(s):\n")
         for msg in messages:
             print(f"ID do SQS: {msg['MessageId']}")
             body = json.loads(msg['Body'])
@@ -57,6 +57,6 @@ try:
 
 except ClientError as e:
     if e.response["Error"]["Code"] == "AWS.SimpleQueueService.NonExistentQueue":
-        print(f"⚠️ A fila '{QUEUE_NAME}' ainda não foi criada no LocalStack.")
+        print(f"A fila '{QUEUE_NAME}' ainda não foi criada no LocalStack.")
     else:
         raise e

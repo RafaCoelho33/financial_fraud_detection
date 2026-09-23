@@ -34,7 +34,7 @@ def get_queue_url() -> str:
             res = sqs.get_queue_url(QueueName=QUEUE_NAME)
             return res["QueueUrl"]
         except Exception:
-            logger.info("⏳ Aguardando que a fila SQS esteja disponível...")
+            logger.info("Aguardando disponibilidade da fila SQS...")
             time.sleep(2)
 
 def process_transaction(transaction: Dict[str, Any]):
@@ -51,20 +51,16 @@ def process_transaction(transaction: Dict[str, Any]):
     tx_id = transaction.get("transaction_id") or str(uuid.uuid4())
 
     if not card_hash:
-        logger.error(f"❌ Transação {tx_id} rejeitada: card_hash não informado.")
+        logger.error(f"Transação {tx_id} rejeitada: card_hash não informado.")
         return
 
-    # -------------------------------------------------------------------------
-    # REGRA 0: Fail-Fast Blacklist no Redis
-    # -------------------------------------------------------------------------
+    # Regra 0: Fail-Fast Blacklist (Redis)
     blacklist_key = f"blacklist:card:{card_hash}"
     if redis_client.get(blacklist_key):
-        logger.warning(f"🚨 [ALERTA DE FRAUDE] O cartão {card_number} está BLOQUEADO na Blacklist!")
+        logger.warning(f"[FRAUD_DETECTED] Cartão {card_number} bloqueado em blacklist.")
         return
 
-    # -------------------------------------------------------------------------
-    # REGRA 1: Limite de Frequência / Card Testing (Redis)
-    # -------------------------------------------------------------------------
+    # Regra 1: Limite de Frequência / Card Testing (Redis)
     freq_key = f"tx_count:{card_hash}"
     current_count = redis_client.incr(freq_key)
     if current_count == 1:
@@ -72,9 +68,7 @@ def process_transaction(transaction: Dict[str, Any]):
 
     is_freq_fraud = current_count > 3
 
-    # -------------------------------------------------------------------------
-    # REGRA 2: Viagem Impossível (Fórmula de Haversine via Redis com Fallback BD)
-    # -------------------------------------------------------------------------
+    # Regra 2: Viagem Impossível (Fórmula de Haversine via Redis com Fallback BD)
     is_geo_fraud = False
     dist_km = 0.0
     speed_kmh = 0.0
@@ -112,9 +106,7 @@ def process_transaction(transaction: Dict[str, Any]):
                 max_kmh=1000.0
             )
 
-    # -------------------------------------------------------------------------
-    # AVALIAÇÃO DE FRAUDE & LOG
-    # -------------------------------------------------------------------------
+    # Avaliação de Fraude e Auditoria
     fraud_reasons = []
     if is_freq_fraud:
         fraud_reasons.append(f"Alta frequência ({current_count} transações no último min)")
@@ -123,21 +115,18 @@ def process_transaction(transaction: Dict[str, Any]):
 
     if fraud_reasons:
         logger.warning(
-            f"🚨 [ALERTA DE FRAUDE] Cartão {card_number} (ID: {tx_id}) | Motivos: {'; '.join(fraud_reasons)}"
+            f"[FRAUD_DETECTED] Cartão {card_number} (ID: {tx_id}) | Motivos: {'; '.join(fraud_reasons)}"
         )
     else:
         logger.info(
-            f"💳 Cartão {card_number} | Valor: R$ {amount} | Freq: {current_count}/min | ✅ APROVADA"
+            f"Transação aprovada | Cartão: {card_number} | Valor: R$ {amount:.2f} | Frequência: {current_count}/min"
         )
 
-    # -------------------------------------------------------------------------
-    # PERSISTÊNCIA NO POSTGRESQL (users & transactions)
-    # -------------------------------------------------------------------------
+    # Persistência Durável (PostgreSQL: users e transactions)
     try:
         # Garante a existência do usuário para respeitar Foreign Key
         user_dao.get_or_create(user_id)
 
-        # Salva a transação no banco durável
         tx_payload = {
             "transaction_id": tx_id,
             "user_id": user_id,
@@ -148,14 +137,12 @@ def process_transaction(transaction: Dict[str, Any]):
             "timestamp": timestamp
         }
         saved_tx = transaction_dao.create(tx_payload)
-        logger.info(f"💾 Transação persistida com sucesso no PostgreSQL [UUID: {saved_tx.get('id')}]")
+        logger.info(f"Transação persistida no PostgreSQL [ID: {saved_tx.get('id')}]")
 
     except Exception as e:
-        logger.error(f"❌ Erro ao persistir transação no PostgreSQL: {e}")
+        logger.error(f"Erro ao persistir transação no PostgreSQL: {e}")
 
-    # -------------------------------------------------------------------------
-    # ATUALIZAÇÃO DO CACHE GEOGRÁFICO NO REDIS (last_tx)
-    # -------------------------------------------------------------------------
+    # Atualização do Cache Geográfico no Redis (TTL 24h)
     if latitude is not None and longitude is not None and timestamp is not None:
         new_last_tx = {
             "latitude": latitude,
@@ -167,7 +154,7 @@ def process_transaction(transaction: Dict[str, Any]):
 def start_worker():
     """Loop infinito que consome as mensagens da fila SQS."""
     queue_url = get_queue_url()
-    logger.info(f"🚀 Worker iniciado! A escutar a fila: {QUEUE_NAME}...\n")
+    logger.info(f"Worker de detecção de fraudes iniciado. Escutando fila: {QUEUE_NAME}")
     
     while True:
         try:
@@ -183,17 +170,17 @@ def start_worker():
                 body = json.loads(msg["Body"])
                 receipt_handle = msg["ReceiptHandle"]
                 
-                logger.info(f"📩 Nova mensagem recebida da fila [ID: {msg['MessageId']}]")
+                logger.info(f"Mensagem recebida da fila SQS [ID: {msg['MessageId']}]")
                 process_transaction(body)
                 
                 sqs.delete_message(
                     QueueUrl=queue_url,
                     ReceiptHandle=receipt_handle
                 )
-                logger.info("🗑️ Mensagem removida da fila com sucesso.\n")
+                logger.info("Mensagem removida da fila SQS com sucesso.")
                 
         except Exception as e:
-            logger.error(f"❌ Erro no processamento do Worker: {str(e)}")
+            logger.error(f"Erro no processamento da mensagem pelo Worker: {str(e)}")
             time.sleep(2)
 
 if __name__ == "__main__":

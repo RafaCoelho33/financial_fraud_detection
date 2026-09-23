@@ -28,7 +28,7 @@ class DatabasePool:
                 separator = "&" if "?" in url else "?"
                 url = f"{url}{separator}sslmode=require"
 
-            logger.info("🔌 Inicializando pool de conexões do PostgreSQL (Psycopg2)...")
+            logger.info("Inicializando pool de conexões PostgreSQL (Psycopg2)...")
             cls._pool = ThreadedConnectionPool(minconn, maxconn, dsn=url)
             
         return cls._pool
@@ -39,7 +39,7 @@ class DatabasePool:
         if cls._pool and not cls._pool.closed:
             cls._pool.closeall()
             cls._pool = None
-            logger.info("🔒 Pool de conexões do PostgreSQL encerrado.")
+            logger.info("Pool de conexões PostgreSQL encerrado.")
 
 @contextmanager
 def get_connection() -> Generator[psycopg2.extensions.connection, None, None]:
@@ -74,8 +74,8 @@ def check_db_connection() -> bool:
         with get_cursor() as cursor:
             cursor.execute("SELECT 1;")
             cursor.fetchone()
-        logger.info("✅ Conexão com o PostgreSQL verificada com sucesso via Psycopg2!")
+        logger.info("Conexão com PostgreSQL verificada com sucesso.")
         return True
     except Exception as e:
-        logger.error(f"❌ Falha na conexão com o banco de dados via Psycopg2: {e}")
+        logger.error(f"Falha na conexão com banco de dados via Psycopg2: {e}")
         return False
