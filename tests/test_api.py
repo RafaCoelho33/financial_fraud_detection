@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.schemas.transaction import TransactionSchema
 from app.services.geo import calculate_haversine_distance, check_impossible_travel
+from app.db.dao.user_dao import UserDAO
 from app.worker.consumer import persist_transaction_record
 
 class TestFraudDetectionAPI(unittest.TestCase):
@@ -169,6 +170,53 @@ class TestFraudDetectionAPI(unittest.TestCase):
         mock_user_dao.get_or_create.assert_called_once_with(self.valid_payload["user_id"])
         mock_tx_dao.create.assert_called_once()
         self.assertEqual(result["status"], "APPROVED")
+
+    @patch("app.db.dao.user_dao.get_redis_client")
+    def test_user_dao_get_by_id_cache_hit(self, mock_get_redis):
+        user_id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+        cached_user = {"id": user_id, "name": "Usuario Cache"}
+        mock_redis = MagicMock()
+        mock_redis.get.return_value = json.dumps(cached_user)
+        mock_get_redis.return_value = mock_redis
+
+        user_dao = UserDAO()
+        user_dao._execute_query = MagicMock()
+
+        user = user_dao.get_by_id(user_id)
+        self.assertEqual(user, cached_user)
+        user_dao._execute_query.assert_not_called()
+        mock_redis.get.assert_called_once_with(f"user:cache:{user_id}")
+
+    @patch("app.db.dao.user_dao.get_redis_client")
+    def test_user_dao_get_by_id_cache_miss_populates_cache(self, mock_get_redis):
+        user_id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+        db_user = {"id": user_id, "name": "Usuario DB"}
+        mock_redis = MagicMock()
+        mock_redis.get.return_value = None
+        mock_get_redis.return_value = mock_redis
+
+        user_dao = UserDAO()
+        user_dao._execute_query = MagicMock(return_value=db_user)
+
+        user = user_dao.get_by_id(user_id)
+        self.assertEqual(user, db_user)
+        user_dao._execute_query.assert_called_once()
+        mock_redis.set.assert_called_once_with(f"user:cache:{user_id}", json.dumps(db_user, default=str), ex=86400)
+
+    @patch("app.db.dao.user_dao.get_redis_client")
+    def test_user_dao_redis_failure_falls_back_to_db(self, mock_get_redis):
+        user_id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+        db_user = {"id": user_id, "name": "Usuario DB"}
+        mock_redis = MagicMock()
+        mock_redis.get.side_effect = Exception("Redis indisponivel")
+        mock_get_redis.return_value = mock_redis
+
+        user_dao = UserDAO()
+        user_dao._execute_query = MagicMock(return_value=db_user)
+
+        user = user_dao.get_by_id(user_id)
+        self.assertEqual(user, db_user)
+        user_dao._execute_query.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()
