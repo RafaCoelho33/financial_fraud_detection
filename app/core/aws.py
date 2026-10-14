@@ -3,14 +3,11 @@ from typing import Optional
 from app.core.config import settings
 
 class AWSClientFactory:
-    """Fábrica centralizada para criação de clientes boto3 com suporte a LocalStack e AWS nativa."""
-    
     _session: Optional[boto3.Session] = None
 
     @classmethod
     def get_session(cls) -> boto3.Session:
         if cls._session is None:
-            # Em produção, ausência de keys faz o boto3 utilizar a IAM Role automaticamente
             cls._session = boto3.Session(
                 region_name=settings.AWS_DEFAULT_REGION,
                 aws_access_key_id=settings.AWS_ACCESS_KEY_ID if settings.ENVIRONMENT in ("dev", "local", "test") else None,
@@ -23,7 +20,6 @@ class AWSClientFactory:
         session = cls.get_session()
         kwargs = {}
         
-        # Redireciona para o LocalStack apenas em ambiente de desenvolvimento, local ou de teste
         if settings.ENVIRONMENT in ("dev", "local", "test") and settings.AWS_ENDPOINT_URL:
             kwargs["endpoint_url"] = settings.AWS_ENDPOINT_URL
             
@@ -31,4 +27,3 @@ class AWSClientFactory:
 
 def get_sqs_client():
     return AWSClientFactory.get_client("sqs")
-

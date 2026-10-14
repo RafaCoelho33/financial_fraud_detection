@@ -1,28 +1,19 @@
+import json
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app.schemas.transaction import TransactionSchema
 from app.services.geo import calculate_haversine_distance, check_impossible_travel
+from app.worker.consumer import persist_transaction_record
 
 class TestFraudDetectionAPI(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
-
-    @patch("app.main.check_db_connection", return_value=True)
-    def test_health_check_endpoint(self, mock_db):
-        """Testa o endpoint de integridade /health."""
-        response = self.client.get("/health")
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["status"], "healthy")
-        self.assertEqual(data["services"]["database"], "connected")
-
-    def test_transaction_schema_masking_and_hashing(self):
-        """Testa mascaramento do cartao e geracao deterministica do hash SHA-256."""
-        payload = {
+        self.valid_payload = {
+            "transaction_id": "c9bf9e57-1685-4c89-bafb-ff5af830be8a",
             "user_id": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
             "amount": 150.00,
             "currency": "BRL",
@@ -43,26 +34,33 @@ class TestFraudDetectionAPI(unittest.TestCase):
                 "card_number": "1234 5678 9012 3456"
             }
         }
-        schema = TransactionSchema(**payload)
+
+    @patch("app.main.check_db_connection", return_value=True)
+    def test_health_check_endpoint(self, mock_db):
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["status"], "healthy")
+        self.assertEqual(data["services"]["database"], "connected")
+
+    def test_transaction_schema_masking_and_hashing(self):
+        schema = TransactionSchema(**self.valid_payload)
         self.assertEqual(schema.payment.card_number, "****3456")
         self.assertEqual(len(schema.payment.card_hash), 64)
         self.assertIsNotNone(schema.transaction_id)
 
     def test_haversine_distance(self):
-        """Calcula a distancia geofisica entre Sao Paulo e Rio de Janeiro (~357 km)."""
         sp_lat, sp_lon = -23.5505, -46.6333
         rj_lat, rj_lon = -22.9068, -43.1729
         distance = calculate_haversine_distance(sp_lat, sp_lon, rj_lat, rj_lon)
         self.assertTrue(350.0 < distance < 370.0)
 
     def test_impossible_travel_detection(self):
-        """Valida deteccao de viagem impossivel (> 1000 km/h)."""
         last_tx = {
             "latitude": -23.5505,
             "longitude": -46.6333,
             "timestamp": "2026-08-07T12:00:00Z"
         }
-        # 5 minutos depois em Nova York (~7600 km de distancia)
         current_tx = {
             "latitude": 40.7128,
             "longitude": -74.0060,
@@ -72,6 +70,105 @@ class TestFraudDetectionAPI(unittest.TestCase):
         self.assertTrue(is_impossible)
         self.assertGreater(distance, 7000.0)
         self.assertGreater(speed, 1000.0)
+
+    @patch("app.main.send_transaction_to_queue")
+    @patch("app.services.fraud_detector.get_redis_client")
+    def test_receive_transaction_approved(self, mock_get_redis, mock_send_queue):
+        mock_redis = MagicMock()
+        mock_redis.get.return_value = None
+        mock_redis.incr.return_value = 1
+        mock_get_redis.return_value = mock_redis
+        mock_send_queue.return_value = "msg-sqs-12345"
+
+        response = self.client.post("/v1/transaction", json=self.valid_payload)
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["status"], "APPROVED")
+        self.assertTrue(data["is_valid"])
+        self.assertEqual(data["queue_message_id"], "msg-sqs-12345")
+
+        mock_send_queue.assert_called_once()
+        enqueued_payload = mock_send_queue.call_args[0][0]
+        self.assertEqual(enqueued_payload["status"], "APPROVED")
+        self.assertTrue(enqueued_payload["is_valid"])
+
+    @patch("app.main.send_transaction_to_queue")
+    @patch("app.services.fraud_detector.get_redis_client")
+    def test_receive_transaction_rejected_blacklist(self, mock_get_redis, mock_send_queue):
+        mock_redis = MagicMock()
+        mock_redis.get.side_effect = lambda k: "1" if "blacklist:" in k else None
+        mock_redis.incr.return_value = 1
+        mock_get_redis.return_value = mock_redis
+        mock_send_queue.return_value = "msg-sqs-rejected-1"
+
+        response = self.client.post("/v1/transaction", json=self.valid_payload)
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data["status"], "REJECTED")
+        self.assertFalse(data["is_valid"])
+        self.assertTrue(any("blacklist" in r.lower() for r in data["reasons"]))
+
+        mock_send_queue.assert_called_once()
+        enqueued_payload = mock_send_queue.call_args[0][0]
+        self.assertEqual(enqueued_payload["status"], "REJECTED")
+
+    @patch("app.main.send_transaction_to_queue")
+    @patch("app.services.fraud_detector.get_redis_client")
+    def test_receive_transaction_rejected_frequency(self, mock_get_redis, mock_send_queue):
+        mock_redis = MagicMock()
+        mock_redis.get.return_value = None
+        mock_redis.incr.return_value = 5
+        mock_get_redis.return_value = mock_redis
+        mock_send_queue.return_value = "msg-sqs-rejected-2"
+
+        response = self.client.post("/v1/transaction", json=self.valid_payload)
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data["status"], "REJECTED")
+        self.assertFalse(data["is_valid"])
+        self.assertTrue(any("frequência" in r.lower() for r in data["reasons"]))
+
+        mock_send_queue.assert_called_once()
+        enqueued_payload = mock_send_queue.call_args[0][0]
+        self.assertEqual(enqueued_payload["status"], "REJECTED")
+
+    @patch("app.main.send_transaction_to_queue")
+    @patch("app.services.fraud_detector.get_redis_client")
+    def test_receive_transaction_rejected_impossible_travel(self, mock_get_redis, mock_send_queue):
+        mock_redis = MagicMock()
+        last_tx = {
+            "latitude": 35.6762,
+            "longitude": 139.6503,
+            "timestamp": datetime.now(timezone.utc).isoformat()
+        }
+        mock_redis.get.side_effect = lambda k: json.dumps(last_tx) if "last_tx:" in k else None
+        mock_redis.incr.return_value = 1
+        mock_get_redis.return_value = mock_redis
+        mock_send_queue.return_value = "msg-sqs-rejected-3"
+
+        response = self.client.post("/v1/transaction", json=self.valid_payload)
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data["status"], "REJECTED")
+        self.assertFalse(data["is_valid"])
+        self.assertTrue(any("viagem impossível" in r.lower() for r in data["reasons"]))
+
+    @patch("app.worker.consumer.transaction_dao")
+    @patch("app.worker.consumer.user_dao")
+    def test_worker_persist_transaction_record(self, mock_user_dao, mock_tx_dao):
+        mock_user_dao.get_or_create.return_value = {"id": self.valid_payload["user_id"]}
+        mock_tx_dao.create.return_value = {
+            "id": self.valid_payload["transaction_id"],
+            "status": "APPROVED"
+        }
+
+        msg_body = dict(self.valid_payload)
+        msg_body["status"] = "APPROVED"
+
+        result = persist_transaction_record(msg_body)
+        mock_user_dao.get_or_create.assert_called_once_with(self.valid_payload["user_id"])
+        mock_tx_dao.create.assert_called_once()
+        self.assertEqual(result["status"], "APPROVED")
 
 if __name__ == "__main__":
     unittest.main()

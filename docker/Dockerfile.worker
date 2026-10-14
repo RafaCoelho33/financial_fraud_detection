@@ -1,14 +1,10 @@
 FROM python:3.11-slim
 
-# Define o diretório de trabalho dentro do container
 WORKDIR /app
 
-# Copia e instala as dependências
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# "Sela" o código da aplicação de forma permanente dentro da imagem
 COPY ./app /app/app
 
-# Comando padrão para executar o consumer do worker
 CMD ["python", "-m", "app.worker.consumer"]

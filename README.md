@@ -20,13 +20,11 @@ Em sistemas de pagamentos e transações financeiras, a detecção de fraude ope
 3. **Detecção Multivetorial**: Ataques modernos utilizam padrões como *Card Testing* (testes automatizados de múltiplos cartões por bots) e clonagem geográfica (*Impossible Travel*).
 4. **Segurança e Privacidade de Dados**: Números brutos de cartões (PAN) não podem trafegar desprotegidos nem ser gravados em texto plano no banco de dados.
 
-Este projeto implementa uma solução corporativa completa para resolver esses desafios, combinando ingestão desacoplada via filas, avaliação em memória com Redis, cálculo geodésico vetorial e persistência durável no PostgreSQL.
+Este projeto implementa uma solução corporativa completa para resolver esses desafios, combinando validação em tempo real em cache com Redis, cálculo geodésico vetorial, buffer assíncrono via filas AWS SQS e persistência durável no PostgreSQL.
 
 ---
 
-## 2. Arquitetura do Sistema e Fluxo Completo
-
-O sistema opera sob o padrão **Event-Driven Architecture (EDA)**, desacoplando a ingestão de borda da avaliação analítica em tempo real e garantindo persistência durável:
+O sistema opera sob o padrão **Write-Behind / Event-Driven Architecture (EDA)**, unindo validação síncrona de baixíssima latência em cache distribuído à persistência assíncrona e resiliente via filas:
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -37,42 +35,38 @@ O sistema opera sob o padrão **Event-Driven Architecture (EDA)**, desacoplando 
        │
        │  POST /v1/transaction (JSON: PAN, valor, merchant, coordenadas, timestamp)
        ▼
-  [ 2. API DE INGESTÃO (FastAPI) ]
+  [ 2. API DE INGESTÃO & VALIDAÇÃO (FastAPI) ]
        │  - Validação estrita de contrato via Pydantic V2
        │  - Sanitização de dados: Mascaramento do PAN (****1234) e Hashing SHA-256
-       │  - Publicação síncrona da mensagem na fila
+       │
+       ├──► [ 3. MOTOR ANALÍTICO EM TEMPO REAL (Redis 7 - 100% Cache) ]
+       │         │
+       │         ├──► Regra 0: Blacklist Instantânea? (blacklist:card:{hash})
+       │         │    └─ [SIM] ──► Rejeitada (Bloqueado)
+       │         │
+       │         ├──► Regra 1: Card Testing / Frequência > 3/min? (tx_count:{hash})
+       │         │    └─ [SIM] ──► Rejeitada (Alta Frequência)
+       │         │
+       │         └──► Regra 2: Viagem Impossível? (last_tx:{hash} + Haversine)
+       │              └─ [SIM] ──► Rejeitada (> 1.000 km/h ou colisão sub-10s)
        │
        ├───────────────────────────────────────────────┐
-       │ (HTTP 202 Accepted em < 50ms)                 │ (Disparo Assíncrono)
-       ▼                                               ▼
-  [ Terminal / E-commerce ]                 [ 3. FILA DISTRIBUÍDA (AWS SQS) ]
-  (Requisição liberada com sucesso)                    │
-                                                       ├─── (Falha após 3 retentativas) ───► [ AWS SQS DLQ ]
-                                                       │                                     (Retenção 14 dias p/ auditoria)
+       │ (RESPOSTA SÍNCRONA IMEDIATA)                  │ (Enfileiramento com status)
+       │ - Válida: HTTP 200 OK (APPROVED)              ▼
+       │ - Fraude: HTTP 400 Bad Request (REJECTED) [ 4. FILA DISTRIBUÍDA (AWS SQS) ]
+       ▼                                               │ (Buffer Write-Behind)
+  [ Terminal / E-commerce ]                            ├─── (Falha após 3 retentativas) ───► [ AWS SQS DLQ ]
+  (Decisão de compra instantânea)                      │                                     (Retenção 14 dias p/ auditoria)
                                                        │ (Long Polling / Consumo Contínuo)
                                                        ▼
-                                            [ 4. WORKER DE DETECÇÃO ]
+                                            [ 5. WORKER DE PERSISTÊNCIA ]
                                                        │
-                                                       ▼
-                                            [ 5. MOTOR ANALÍTICO (Redis 7 - Em Memória) ]
-                                                       │
-                                                       ├──► Regra 0: Blacklist Instantânea?
-                                                       │    └─ [SIM] ──► [ ALERTA: Cartão Bloqueado ]
-                                                       │
-                                                       ├──► Regra 1: Card Testing (Frequência > 3/min)?
-                                                       │    └─ [SIM] ──► [ ALERTA: Fraude de Alta Frequência ]
-                                                       │
-                                                       └──► Regra 2: Viagem Impossível (Fórmula de Haversine)?
-                                                            ├─ Coordenadas da última transação no cache (TTL 24h)
-                                                            ├─ Velocidade calculada > 1000 km/h ou colisão sub-10s
-                                                            └─ [SIM] ──► [ ALERTA: Viagem Impossível ]
-                                                       │
-                                                       │ (Transação Avaliada e Aprovada / Rejeitada)
                                                        ▼
                                             [ 6. PERSISTÊNCIA DURÁVEL (PostgreSQL 15 - ACID) ]
                                                - Pool thread-safe (ThreadedConnectionPool) & Padrão DAO
-                                               - Inserção na tabela 'transactions'
-                                               - Atualização de histórico para auditoria e conformidade
+                                               - Inserção na tabela 'users' (Foreign Key garantida)
+                                               - Inserção na tabela 'transactions' com coluna 'status'
+                                               - Auditoria completa de transações aprovadas e rejeitadas
 ```
 
 ---
@@ -91,7 +85,7 @@ Para proteger os dados financeiros em nuvem, a infraestrutura adota a política 
 
 ## 4. Regras e Algoritmos do Motor Antifraude
 
-O processamento analítico no Worker avalia múltiplos vetores em frações de milissegundo:
+A validação analítica ocorre em tempo real no ciclo da requisição, consultando exclusivamente o Redis para resposta instantânea (< 5ms):
 
 ### Regra 0: Bloqueio Imediato (Fail-Fast Blacklist)
 * **Complexidade**: $\mathcal{O}(1)$ em memória via Redis.
@@ -103,18 +97,18 @@ O processamento analítico no Worker avalia múltiplos vetores em frações de m
 
 ### Regra 2: Viagem Impossivel (Fórmula de Haversine)
 * **Conceito**: Detecta o uso do mesmo cartão físico em coordenadas geográficas distantes em um intervalo temporal incompatível com a velocidade de deslocamento humano ou aviação comercial.
-* **Mecanismo Matematico**: Cálculo da distância ortodrômica (círculo máximo) sobre a superfície da Terra ($R = 6.371	ext{ km}$):
+* **Mecanismo Matematico**: Cálculo da distância ortodrômica (círculo máximo) sobre a superfície da Terra ($R = 6.371\text{ km}$):
 
-$$\Delta \phi = 	ext{rad}(	ext{lat}_2 - 	ext{lat}_1), \quad \Delta \lambda = 	ext{rad}(	ext{lon}_2 - 	ext{lon}_1)$$
+$$\Delta \phi = \text{rad}(\text{lat}_2 - \text{lat}_1), \quad \Delta \lambda = \text{rad}(\text{lon}_2 - \text{lon}_1)$$
 
-$$a = \sin^2\left(rac{\Delta \phi}{2}ight) + \cos(	ext{rad}(	ext{lat}_1)) \cdot \cos(	ext{rad}(	ext{lat}_2)) \cdot \sin^2\left(rac{\Delta \lambda}{2}ight)$$
+$$a = \sin^2\left(\frac{\Delta \phi}{2}\right) + \cos(\text{rad}(\text{lat}_1)) \cdot \cos(\text{rad}(\text{lat}_2)) \cdot \sin^2\left(\frac{\Delta \lambda}{2}\right)$$
 
-$$d = 2 \cdot R \cdot 	ext{atan2}\left(\sqrt{a}, \sqrt{1 - a}ight)$$
+$$d = 2 \cdot R \cdot \text{atan2}\left(\sqrt{a}, \sqrt{1 - a}\right)$$
 
 * **Critérios de Decisão**:
   * **Velocidade Superior a 1.000 km/h**: Flagrada como fraude de viagem impossível.
   * **Colisao Sub-10 Segundos**: Transações com distância superior a 1 km registradas em intervalo menor que 10 segundos são bloqueadas instantaneamente (locais simultâneos).
-* **Estratégia de Cache de Alta Velocidade**: As coordenadas da última transação são gravadas no Redis com TTL de 24 horas (`last_tx:{card_hash}`). Se o cache expirar, o sistema realiza fallback automático para o PostgreSQL usando o índice composto.
+* **Estratégia de Cache**: As coordenadas da última transação são gravadas no Redis com TTL de 24 horas (`last_tx:{card_hash}`). Apenas transações válidas atualizam a localização de referência.
 
 ---
 
@@ -122,11 +116,12 @@ $$d = 2 \cdot R \cdot 	ext{atan2}\left(\sqrt{a}, \sqrt{1 - a}ight)$$
 
 | Decisao | Abordagem Adotada | Racional Técnico |
 | :--- | :--- | :--- |
-| **Ingestao Assincrona** | AWS SQS com Long Polling | Absorve picos de carga (Black Friday) com resposta HTTP 202 imediata para o cliente, prevenindo saturação de recursos. |
+| **Validação em Tempo Real** | Redis In-Memory (< 5ms) | Todas as condicionais são checadas em cache na requisição para retornar resposta síncrona imediata (APPROVED / REJECTED) ao lojista. |
+| **Write-Behind / Ingestão Assíncrona** | Buffer AWS SQS com Long Polling | Desacopla a gravação em disco do PostgreSQL da resposta ao cliente, prevenindo gargalos em picos de transações. |
 | **Tolerancia a Falhas** | Dead Letter Queue (DLQ) | Mensagens com falha após 3 tentativas de processamento são movidas para a fila DLQ com retenção de 14 dias para análise e reprocessamento seguro. |
 | **Camada de Banco Nativa** | Psycopg2 com DAO Pattern | Elimina overhead de memória e tempo de inicialização de ORMs pesados. Garante controle estrito de SQL parametrizado contra injeções. |
 | **Gerenciamento de Conexoes**| `ThreadedConnectionPool` | Pool de conexões thread-safe reutilizável com context managers (`get_connection` e `get_cursor`), gerenciando commits e rollbacks automáticos. |
-| **Estrategia Hibrida de Dados**| Redis (L1) + PostgreSQL (L2)| Redis gerencia contadores atômicos e estados de 24h a < 2ms; PostgreSQL provê persistência definitiva ACID para auditoria e compliance. |
+| **Estrategia Hibrida de Dados**| Redis (L1) + PostgreSQL (L2)| Redis gerencia contadores atômicos e estados de 24h a < 2ms; PostgreSQL provê persistência definitiva ACID para auditoria e compliance com status. |
 | **Conformidade e Privacidade** | Mascaramento PAN & SHA-256 | Número de cartão mascarado (`****1234`) na borda e geração de hash SHA-256 determinística para rastreamento sem violar dados sensíveis. |
 | **Infraestrutura como Codigo** | Terraform com LocalStack | Código HCL 100% idêntico entre o ambiente local (LocalStack) e a nuvem AWS real, garantindo reprodutibilidade do ambiente. |
 
@@ -158,16 +153,19 @@ CREATE TABLE IF NOT EXISTS transactions (
     amount NUMERIC(12, 2) NOT NULL,
     latitude DOUBLE PRECISION NOT NULL,
     longitude DOUBLE PRECISION NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'APPROVED',
     timestamp TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS ix_transactions_user_id ON transactions (user_id);
 CREATE INDEX IF NOT EXISTS ix_transactions_card_hash ON transactions (card_hash);
+CREATE INDEX IF NOT EXISTS ix_transactions_status ON transactions (status);
 CREATE INDEX IF NOT EXISTS idx_transactions_card_timestamp ON transactions (card_hash, timestamp DESC);
 ```
 
 ### Destaques do Esquema:
 * **Chaves Primarias UUID**: Previnem enumeração sequencial e permitem geração de IDs na aplicação antes da inserção.
+* **Coluna `status` para Auditoria**: Registra explicitamente se a transação persistida foi `APPROVED` ou `REJECTED`.
 * **Coluna `metadata` em `JSONB`**: Permite evolução flexível de atributos cadastrais (IPs de cadastro, flags de risco, dispositivos) sem necessidade de migrações frequentes de DDL.
 * **Índice Composto `idx_transactions_card_timestamp`**: Otimiza a consulta das últimas transações de um cartão ordenadas por tempo decrescente em complexidade logarítmica.
 

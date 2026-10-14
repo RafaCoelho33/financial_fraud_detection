@@ -13,11 +13,9 @@ sqs = boto3.client(
 QUEUE_NAME = "financial-transactions-queue"
 
 try:
-    # 1. Obtém a URL da fila e corrige a resolução para a máquina local
     response_url = sqs.get_queue_url(QueueName=QUEUE_NAME)
     queue_url = response_url["QueueUrl"].replace("http://localstack:", "http://localhost:")
     
-    # 2. Inspeciona o total de mensagens (Disponíveis vs Invisíveis)
     attrs = sqs.get_queue_attributes(
         QueueUrl=queue_url,
         AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"]
@@ -30,12 +28,11 @@ try:
     print(f"   • Mensagens disponíveis para leitura: {visible}")
     print(f"   • Mensagens invisíveis (em tempo de espera): {not_visible}\n")
 
-    # 3. Lê usando Long Polling (WaitTimeSeconds=5 força a varredura completa)
     response = sqs.receive_message(
         QueueUrl=queue_url,
         MaxNumberOfMessages=10,
-        VisibilityTimeout=0,  # Não esconde a mensagem após ler
-        WaitTimeSeconds=5     # Aguarda até 5 segundos para garantir a busca
+        VisibilityTimeout=0,
+        WaitTimeSeconds=5
     )
 
     messages = response.get("Messages", [])

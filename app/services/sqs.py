@@ -9,7 +9,6 @@ logger = logging.getLogger(__name__)
 _cached_queue_url: Optional[str] = None
 
 def get_or_create_queue() -> str:
-    """Obtém a URL da fila SQS e armazena em cache global (Warm Starts no Lambda)."""
     global _cached_queue_url
     if _cached_queue_url:
         return _cached_queue_url
@@ -28,7 +27,6 @@ def get_or_create_queue() -> str:
     return _cached_queue_url
 
 def send_transaction_to_queue(transaction_data: dict) -> str:
-    """Publica os dados da transação como JSON na fila do SQS de forma síncrona."""
     sqs_client = get_sqs_client()
     queue_url = get_or_create_queue()
     
