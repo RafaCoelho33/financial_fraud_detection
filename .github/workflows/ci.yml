@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - run: pip install -r requirements-dev.txt
+      - run: pip install -r requirements.txt
       - run: pytest tests/unit -v --cov=app --cov-report=term-missing
 
   terraform:
