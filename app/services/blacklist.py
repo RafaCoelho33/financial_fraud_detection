@@ -80,3 +80,10 @@ def remove_from_blacklist(card_hash: str) -> bool:
     """Remove um card_hash da blacklist do Redis; retorna True se existia."""
     deleted = get_redis_client().delete(_blacklist_key(card_hash))
     return bool(deleted)
+
+
+class BlacklistService:
+    add = staticmethod(add_to_blacklist)
+    get = staticmethod(get_blacklist_entry)
+    remove = staticmethod(remove_from_blacklist)
+    validate_hash = staticmethod(validate_card_hash)

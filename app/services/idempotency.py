@@ -38,3 +38,8 @@ def save_idempotent_response(idempotency_key: str, response_payload: dict[str, A
         )
     except RedisError as exc:
         logger.warning("Falha ao salvar cache de idempotência (%s): %s", idempotency_key, exc)
+
+
+class IdempotencyService:
+    get = staticmethod(get_idempotent_response)
+    save = staticmethod(save_idempotent_response)
