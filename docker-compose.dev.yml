@@ -1,3 +1,21 @@
+x-app-common: &app-common
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  env_file:
+    - .env.dev
+  environment:
+    - ENVIRONMENT=dev
+  volumes:
+    - ./app:/app/app
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    localstack:
+      condition: service_healthy
+
 services:
   postgres:
     image: postgres:15-alpine
@@ -36,50 +54,29 @@ services:
     ports:
       - "4566:4566"
     environment:
+      - SERVICES=sqs
       - AWS_DEFAULT_REGION=us-east-1
       - DOCKER_HOST=unix:///var/run/docker.sock
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock"
+      - ./docker/localstack/init-sqs.sh:/etc/localstack/init/ready.d/init-sqs.sh:ro
+    healthcheck:
+      test: ["CMD", "awslocal", "sqs", "get-queue-url", "--queue-name", "financial-transactions-queue"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
 
   api:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.api
+    <<: *app-common
     container_name: fraud_api_dev
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
     ports:
       - "8000:8000"
-    env_file:
-      - .env.dev
-    environment:
-      - ENVIRONMENT=dev
-    volumes:
-      - ./app:/app/app
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      localstack:
-        condition: service_started
 
   worker:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.worker
+    <<: *app-common
     container_name: fraud_worker_dev
-    env_file:
-      - .env.dev
-    environment:
-      - ENVIRONMENT=dev
-    volumes:
-      - ./app:/app/app
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      localstack:
-        condition: service_started
+    command: ["python", "-m", "app.worker.consumer"]
 
 volumes:
   postgres_data_dev:

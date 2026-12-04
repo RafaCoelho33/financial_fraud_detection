@@ -1,351 +1,259 @@
 # Financial Fraud Detection Engine
 
+[![CI](https://github.com/RafaCoelho33/financial_fraud_detection/actions/workflows/ci.yml/badge.svg)](https://github.com/RafaCoelho33/financial_fraud_detection/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![AWS SQS](https://img.shields.io/badge/AWS_SQS-Queue-FF9900?style=for-the-badge&logo=amazonsqs&logoColor=white)](https://aws.amazon.com/sqs/)
 [![Redis](https://img.shields.io/badge/Redis-7.0-DC382D?style=for-the-badge&logo=redis&logoColor=white)](https://redis.io/)
+[![AWS SQS](https://img.shields.io/badge/AWS_SQS-Queue_%2B_DLQ-FF9900?style=for-the-badge&logo=amazonsqs&logoColor=white)](https://aws.amazon.com/sqs/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Alembic](https://img.shields.io/badge/Alembic-SQL_Migrations-6BA81E?style=for-the-badge)](https://alembic.sqlalchemy.org/)
+[![Prometheus](https://img.shields.io/badge/Prometheus-Metrics-E6522C?style=for-the-badge&logo=prometheus&logoColor=white)](https://prometheus.io/)
 [![Terraform](https://img.shields.io/badge/Terraform-1.5+-844FBA?style=for-the-badge&logo=terraform&logoColor=white)](https://www.terraform.io/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
 
-> **Microsserviço de Ingestão e Motor de Detecção de Fraudes em Tempo Real** estruturado sob **Arquitetura Orientada a Eventos (EDA)**, estratégias de **Cache Distribuído em Memória**, **Modelagem Relacional Otimizada** e **Topologia de Rede Zero Trust**.
-
----
-
-## 1. Visao Geral e Desafio de Engenharia
-
-Em sistemas de pagamentos e transações financeiras, a detecção de fraude opera sob restrições extremas:
-1. **Latência Crítica (< 50ms)**: O processo de ingestão não pode reter a requisição do lojista ou da maquininha de cartão.
-2. **Resiliência a Picos de Tráfego**: Promoções e datas comemorativas geram rajadas massivas de transações que podem sobrecarregar a camada de persistência.
-3. **Detecção Multivetorial**: Ataques modernos utilizam padrões como *Card Testing* (testes automatizados de múltiplos cartões por bots) e clonagem geográfica (*Impossible Travel*).
-4. **Segurança e Privacidade de Dados**: Números brutos de cartões (PAN) não podem trafegar desprotegidos nem ser gravados em texto plano no banco de dados.
-
-Este projeto implementa uma solução corporativa completa para resolver esses desafios, combinando validação em tempo real em cache com Redis, cálculo geodésico vetorial, buffer assíncrono via filas AWS SQS e persistência durável no PostgreSQL.
+> **Motor de Detecção de Fraudes Financeiras em Tempo Real** construído com **Arquitetura Orientada a Eventos (Write-Behind)**, **Risk Score dinâmico (0–100)** em Redis, persistência em lote no PostgreSQL e observabilidade pronta para produção.
 
 ---
 
-O sistema opera sob o padrão **Write-Behind / Event-Driven Architecture (EDA)**, unindo validação síncrona de baixíssima latência em cache distribuído à persistência assíncrona e resiliente via filas:
+## 1. O Problema que Este Projeto Resolve
+
+Em pagamentos com cartão, o antifraude precisa equilibrar quatro exigências ao mesmo tempo:
+
+1. **Resposta rápida (< 50 ms):** O caixa ou e-commerce não pode ficar esperando gravação em banco relacional.
+2. **Resistência a picos:** Datas promocionais geram rajadas de requisições que derrubariam escritas diretas no PostgreSQL.
+3. **Decisões com nuance (não apenas "sim" ou "não"):** Nem toda suspeita deve ser bloqueada imediatamente — algumas precisam ir para **revisão manual (`REVIEW`)**.
+4. **Privacidade e rastreabilidade:** Números de cartão (PAN) nunca trafegam nem são gravados em texto plano, e toda decisão precisa deixar trilha completa de auditoria.
+
+---
+
+## 2. Como a Arquitetura Funciona (Fluxo End-to-End)
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│                               FLUXO COMPLETO DA APLICAÇÃO (END-TO-END)                                  │
-└─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  [ Cliente / Gateway ]
+         │  POST /v1/transaction  (Headers: Idempotency-Key, X-Correlation-ID)
+         ▼
+  [ FastAPI + Middleware de Observabilidade ]
+         │  1. Propaga X-Correlation-ID e mede latência no Prometheus
+         │  2. Verifica Idempotency-Key no Redis (evita reavaliar retries de rede)
+         │  3. Valida contrato (Pydantic V2: Decimal, lat/lon, ISO-4217)
+         │  4. Mascara PAN (****1234) e gera HMAC-SHA256 com pepper secreto
+         ▼
+  [ Motor de Risco em Tempo Real (Redis 7 — 1 a 3 RTTs) ]
+         │  • RTT 1 (MGET): lê blacklist + última localização + média histórica de uma vez
+         │      └─ Se estiver na Blacklist -> HTTP 200 REJECTED imediato (fail-fast, sem SQS)
+         │  • RTT 2 (MULTI/EXEC): atualiza Sliding Window real (Sorted Set) + cartões por device
+         │  • Em memória (0 RTT): Haversine (viagem impossível), anomalia de valor e MCC de risco
+         │  • RTT 3 (se APPROVED): atualiza última localização (sem sobrescrever eventos mais novos)
+         │                         e média móvel do cartão
+         │
+         ├───────────────────────────────┐
+         │ Resposta síncrona (HTTP 200)  │ Publica evento + X-Correlation-ID
+         │ APPROVED / REVIEW / REJECTED  ▼
+         ▼                      [ AWS SQS + DLQ ]
+  [ Terminal / App ]                     │ Long Polling (lotes de até 10 mensagens)
+                                         ├──► Poison pill (JSON/schema inválido) -> DLQ rápida
+                                         ▼
+                                [ Worker em Lote ]
+                                         │ 1 única transação ACID (execute_values)
+                                         ▼
+                                [ PostgreSQL 15 ]
+                                  • Tabela única 'transactions' com auditoria completa
+                                  • Índice parcial dedicado para REVIEW / REJECTED
+```
 
-  [ 1. CLIENTE / ORIGEM ]
-       │
-       │  POST /v1/transaction (JSON: PAN, valor, merchant, coordenadas, timestamp)
-       ▼
-  [ 2. API DE INGESTÃO & VALIDAÇÃO (FastAPI) ]
-       │  - Validação estrita de contrato via Pydantic V2
-       │  - Sanitização de dados: Mascaramento do PAN (****1234) e Hashing SHA-256
-       │
-       ├──► [ 3. MOTOR ANALÍTICO EM TEMPO REAL (Redis 7 - 100% Cache) ]
-       │         │
-       │         ├──► Regra 0: Blacklist Instantânea? (blacklist:card:{hash})
-       │         │    └─ [SIM] ──► Rejeitada (Bloqueado)
-       │         │
-       │         ├──► Regra 1: Card Testing / Frequência > 3/min? (tx_count:{hash})
-       │         │    └─ [SIM] ──► Rejeitada (Alta Frequência)
-       │         │
-       │         └──► Regra 2: Viagem Impossível? (last_tx:{hash} + Haversine)
-       │              └─ [SIM] ──► Rejeitada (> 1.000 km/h ou colisão sub-10s)
-       │
-       ├───────────────────────────────────────────────┐
-       │ (RESPOSTA SÍNCRONA IMEDIATA)                  │ (Enfileiramento com status)
-       │ - Válida: HTTP 200 OK (APPROVED)              ▼
-       │ - Fraude: HTTP 400 Bad Request (REJECTED) [ 4. FILA DISTRIBUÍDA (AWS SQS) ]
-       ▼                                               │ (Buffer Write-Behind)
-  [ Terminal / E-commerce ]                            ├─── (Falha após 3 retentativas) ───► [ AWS SQS DLQ ]
-  (Decisão de compra instantânea)                      │                                     (Retenção 14 dias p/ auditoria)
-                                                       │ (Long Polling / Consumo Contínuo)
-                                                       ▼
-                                            [ 5. WORKER DE PERSISTÊNCIA ]
-                                                       │
-                                                       ▼
-                                            [ 6. PERSISTÊNCIA DURÁVEL (PostgreSQL 15 - ACID) ]
-                                               - Pool thread-safe (ThreadedConnectionPool) & Padrão DAO
-                                               - Inserção na tabela 'users' (Foreign Key garantida)
-                                               - Inserção na tabela 'transactions' com coluna 'status'
-                                               - Auditoria completa de transações aprovadas e rejeitadas
+> As decisões arquiteturais detalhadas estão documentadas nos ADRs em [docs/adr/](docs/adr/).
+
+---
+
+## 3. Motor de Risco Dinâmico (Risk Score 0–100)
+
+Cada regra é uma função pura e independente em [app/services/rules.py](app/services/rules.py). Quando uma regra dispara, ela adiciona pontos ao **Risk Score** (limitado a 100):
+
+| Código da Regra | O que detecta | Como funciona | Peso |
+| :--- | :--- | :--- | :---: |
+| `CARD_BLACKLISTED` | Cartão em lista de bloqueio | Chave `blacklist:card:{hash}` no Redis (*fail-fast*, não vai ao SQS) | **100** |
+| `IMPOSSIBLE_TRAVEL` | Cartão usado em locais distantes em tempo impossível | Fórmula de Haversine: > 1.000 km/h ou > 1 km em < 10s | **85** |
+| `HIGH_FREQUENCY` | *Card Testing* (bots testando rajadas) | **Janela deslizante real** (`Sorted Set`) > 3 transações / 60s | **80** |
+| `DEVICE_CARD_RING` | Múltiplos cartões no mesmo aparelho (*fraud ring*) | `SET` no Redis contando > 2 cartões distintos no mesmo `device_id` | **50** |
+| `HIGH_AMOUNT` / `AMOUNT_ANOMALY` | Valor fora do padrão | Compra >= R$ 5.000 ou >= 4x a média histórica do cartão | **45** |
+| `HIGH_RISK_MCC` | Categoria sensível com valor relevante | MCC de alto risco (ex.: `6051` cripto, `7995` apostas) com valor >= R$ 500 | **40** |
+
+### Faixas de Decisão (configuráveis via variáveis de ambiente)
+* **`0 – 39` → `APPROVED`:** Compra liberada e usada para atualizar histórico geográfico e média de valor.
+* **`40 – 79` → `REVIEW`:** Compra suspeita encaminhada para revisão manual / autenticação extra.
+* **`80 – 100` → `REJECTED`:** Bloqueada automaticamente por alto risco de fraude.
+
+### E se o Redis ficar indisponível?
+O comportamento é explícito pela variável `FRAUD_FAIL_OPEN`:
+* `FRAUD_FAIL_OPEN=false` (**padrão**): a transação não é aprovada no escuro — ela degrada com segurança para **`REVIEW`** (motivo `REDIS_UNAVAILABLE`) e é registrada no SQS/PostgreSQL.
+* `FRAUD_FAIL_OPEN=true`: prioriza conversão aprovando temporariamente e incrementa a métrica `fraud_redis_errors_total`.
+
+---
+
+## 4. Banco de Dados, Índice Parcial e Alembic
+
+### Por que uma única tabela `transactions` com Índice Parcial?
+Em vez de manter duas tabelas quase idênticas (`transactions` e `rejected_transactions`), todas as transações auditadas ficam na tabela única `transactions` com `status`, `risk_score`, `reasons JSONB` e `metadata JSONB`:
+* Facilita transições de estado (ex.: uma transação `REVIEW` aprovada depois por um analista).
+* Mantém o extrato completo por usuário em uma única consulta sem `UNION`.
+* Para acelerar o histórico de transações suspeitas/rejeitadas por usuário, usamos um **índice parcial** do PostgreSQL:
+  ```sql
+  CREATE INDEX idx_transactions_flagged_by_user
+      ON transactions (user_id, timestamp DESC)
+      WHERE status IN ('REVIEW', 'REJECTED');
+  ```
+  Ele ocupa muito menos espaço que um índice completo e entrega a mesma velocidade de uma tabela separada quando filtramos `status=REJECTED` ou `status=REVIEW`.
+
+### Como o Alembic entra no projeto (sem abrir mão de Psycopg2 puro)
+O script [01-schema.sql](docker/initdb/01-schema.sql) só roda quando o volume do PostgreSQL é criado do zero. Em um banco que já tem dados, alterações de schema precisam ser aplicadas de forma controlada e rastreável.
+
+Para isso usamos o **Alembic em modo SQL puro**:
+* **Em tempo de execução (API e Worker):** continuamos usando **100% Psycopg2 nativo** (SQL parametrizado, CTE atômica e `execute_values` em lote) — sem ORM e sem overhead de memória.
+* **Na evolução do schema:** as migrações em [alembic/versions/](alembic/versions/) executam SQL puro via `op.execute(...)`, versionando o histórico (`001_initial_schema` → `002_risk_audit_partial_idx`) com suporte a `upgrade` e `downgrade`.
+
+Comandos úteis:
+```bash
+# Aplicar todas as migrações pendentes dentro do container
+docker compose -f docker-compose.dev.yml exec api alembic upgrade head
+
+# Conferir revisão atual aplicada no banco
+docker compose -f docker-compose.dev.yml exec api alembic current
+
+# Reverter a última migração (ex.: voltar da 002 para a 001)
+docker compose -f docker-compose.dev.yml exec api alembic downgrade -1
 ```
 
 ---
 
-## 3. Topologia de Rede e Seguranca Zero Trust
+## 5. Endpoints da API
 
-Para proteger os dados financeiros em nuvem, a infraestrutura adota a política de **Defesa em Profundidade**:
+A documentação interativa (OpenAPI / Swagger) fica disponível em `http://localhost:8000/docs`.
 
-### Pilares de Seguranca Aplicados:
-* **Banco 100% Inacessivel pela Internet**: O Amazon RDS reside exclusivamente na sub-rede privada, sem endereço IP público nem gateway direto.
-* **Encadeamento de Security Groups**: O `DB-SG` autoriza a porta `5432` unicamente para o grupo de segurança `App-SG`, tornando o banco imune a scanners e ataques de força bruta externos.
-* **Acesso Administrativo Via Tunel SSH**: Conexões de desenvolvimento e manutenção (via DBeaver ou scripts) são tuneladas através da instância EC2 com par de chaves assimétricas `.pem`.
-* **Tráfego Interno de Produção**: Em produção, a aplicação FastAPI roda na mesma VPC e se comunica diretamente com o endpoint interno do RDS com latência de frações de milissegundo.
-
----
-
-## 4. Regras e Algoritmos do Motor Antifraude
-
-A validação analítica ocorre em tempo real no ciclo da requisição, consultando exclusivamente o Redis para resposta instantânea (< 5ms):
-
-### Regra 0: Bloqueio Imediato (Fail-Fast Blacklist)
-* **Complexidade**: $\mathcal{O}(1)$ em memória via Redis.
-* **Mecanismo**: Chave `blacklist:card:{card_hash}` consultada instantaneamente antes de qualquer execução de regras ou queries no banco. Se o cartão constar na lista negra, a transação é descartada imediatamente.
-
-### Regra 1: Analise de Frequencia e Card Testing (Rate Limiting)
-* **Mecanismo**: Identifica ataques automatizados por bots em que múltiplos valores baixos são testados em segundos.
-* **Implementacao**: Chave `tx_count:{card_hash}` manipulada atomicamente via comando `INCR` com expiração de janela deslizante de 60 segundos (`EXPIRE 60`). Caso o contador supere 3 transações no período, a transação é flagrada como fraude de alta frequência.
-
-### Regra 2: Viagem Impossivel (Fórmula de Haversine)
-* **Conceito**: Detecta o uso do mesmo cartão físico em coordenadas geográficas distantes em um intervalo temporal incompatível com a velocidade de deslocamento humano ou aviação comercial.
-* **Mecanismo Matematico**: Cálculo da distância ortodrômica (círculo máximo) sobre a superfície da Terra ($R = 6.371\text{ km}$):
-
-$$\Delta \phi = \text{rad}(\text{lat}_2 - \text{lat}_1), \quad \Delta \lambda = \text{rad}(\text{lon}_2 - \text{lon}_1)$$
-
-$$a = \sin^2\left(\frac{\Delta \phi}{2}\right) + \cos(\text{rad}(\text{lat}_1)) \cdot \cos(\text{rad}(\text{lat}_2)) \cdot \sin^2\left(\frac{\Delta \lambda}{2}\right)$$
-
-$$d = 2 \cdot R \cdot \text{atan2}\left(\sqrt{a}, \sqrt{1 - a}\right)$$
-
-* **Critérios de Decisão**:
-  * **Velocidade Superior a 1.000 km/h**: Flagrada como fraude de viagem impossível.
-  * **Colisao Sub-10 Segundos**: Transações com distância superior a 1 km registradas em intervalo menor que 10 segundos são bloqueadas instantaneamente (locais simultâneos).
-* **Estratégia de Cache**: As coordenadas da última transação são gravadas no Redis com TTL de 24 horas (`last_tx:{card_hash}`). Apenas transações válidas atualizam a localização de referência.
-
----
-
-## 5. Decisoes de Engenharia e Principios Arquiteturais
-
-| Decisao | Abordagem Adotada | Racional Técnico |
+| Método | Rota | O que faz |
 | :--- | :--- | :--- |
-| **Validação em Tempo Real** | Redis In-Memory (< 5ms) | Todas as condicionais são checadas em cache na requisição para retornar resposta síncrona imediata (APPROVED / REJECTED) ao lojista. |
-| **Write-Behind / Ingestão Assíncrona** | Buffer AWS SQS com Long Polling | Desacopla a gravação em disco do PostgreSQL da resposta ao cliente, prevenindo gargalos em picos de transações. |
-| **Tolerancia a Falhas** | Dead Letter Queue (DLQ) | Mensagens com falha após 3 tentativas de processamento são movidas para a fila DLQ com retenção de 14 dias para análise e reprocessamento seguro. |
-| **Camada de Banco Nativa** | Psycopg2 com DAO Pattern | Elimina overhead de memória e tempo de inicialização de ORMs pesados. Garante controle estrito de SQL parametrizado contra injeções. |
-| **Gerenciamento de Conexoes**| `ThreadedConnectionPool` | Pool de conexões thread-safe reutilizável com context managers (`get_connection` e `get_cursor`), gerenciando commits e rollbacks automáticos. |
-| **Estrategia Hibrida de Dados**| Redis (L1) + PostgreSQL (L2)| Redis gerencia contadores atômicos e estados de 24h a < 2ms; PostgreSQL provê persistência definitiva ACID para auditoria e compliance com status. |
-| **Conformidade e Privacidade** | Mascaramento PAN & SHA-256 | Número de cartão mascarado (`****1234`) na borda e geração de hash SHA-256 determinística para rastreamento sem violar dados sensíveis. |
-| **Infraestrutura como Codigo** | Terraform com LocalStack | Código HCL 100% idêntico entre o ambiente local (LocalStack) e a nuvem AWS real, garantindo reprodutibilidade do ambiente. |
+| `POST` | `/v1/transaction` | Avalia a transação, retorna HTTP `200` com `status` (`APPROVED`/`REVIEW`/`REJECTED`), `risk_score` e `triggered_rules`. Aceita `Idempotency-Key` e `X-Correlation-ID`. |
+| `GET` | `/v1/transactions/{id}` | Consulta uma transação persistida no PostgreSQL com trilha completa de auditoria. |
+| `GET` | `/v1/users/{user_id}/transactions` | Lista histórico paginado do usuário (`?status=REJECTED&limit=50&offset=0`). |
+| `POST` | `/v1/blacklist` | Adiciona cartão (por `card_number` convertido em HMAC ou `card_hash`) à blacklist no Redis, com TTL opcional. |
+| `GET` | `/v1/blacklist/{card_hash}` | Verifica se o cartão está bloqueado, motivo e TTL restante. |
+| `DELETE` | `/v1/blacklist/{card_hash}` | Remove o cartão da blacklist. |
+| `GET` | `/health` | Checa **Redis**, **SQS** e **PostgreSQL** (`200 healthy`, `200 degraded` se apenas o banco cair, `503 unhealthy` se Redis ou SQS caírem). |
+| `GET` | `/metrics` | Expõe métricas no formato **Prometheus** (`fraud_transactions_total`, `fraud_rules_triggered_total`, `fraud_evaluation_duration_seconds`, `worker_messages_processed_total`, etc.). |
 
 ---
 
-## 6. Modelagem de Dados Relacional (PostgreSQL)
-
-O esquema relacional é estruturado para suportar alto volume de inserção e consultas temporais ultrarrápidas:
-
-```sql
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-
--- 1. TABELA DE USUÁRIOS
-CREATE TABLE IF NOT EXISTS users (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name VARCHAR(255),
-    document VARCHAR(20) UNIQUE,
-    metadata JSONB,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS ix_users_document ON users (document);
-
--- 2. TABELA DE TRANSAÇÕES
-CREATE TABLE IF NOT EXISTS transactions (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    card_hash VARCHAR(64) NOT NULL,
-    amount NUMERIC(12, 2) NOT NULL,
-    latitude DOUBLE PRECISION NOT NULL,
-    longitude DOUBLE PRECISION NOT NULL,
-    status VARCHAR(20) NOT NULL DEFAULT 'APPROVED',
-    timestamp TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS ix_transactions_user_id ON transactions (user_id);
-CREATE INDEX IF NOT EXISTS ix_transactions_card_hash ON transactions (card_hash);
-CREATE INDEX IF NOT EXISTS ix_transactions_status ON transactions (status);
-CREATE INDEX IF NOT EXISTS idx_transactions_card_timestamp ON transactions (card_hash, timestamp DESC);
-```
-
-### Destaques do Esquema:
-* **Chaves Primarias UUID**: Previnem enumeração sequencial e permitem geração de IDs na aplicação antes da inserção.
-* **Coluna `status` para Auditoria**: Registra explicitamente se a transação persistida foi `APPROVED` ou `REJECTED`.
-* **Coluna `metadata` em `JSONB`**: Permite evolução flexível de atributos cadastrais (IPs de cadastro, flags de risco, dispositivos) sem necessidade de migrações frequentes de DDL.
-* **Índice Composto `idx_transactions_card_timestamp`**: Otimiza a consulta das últimas transações de um cartão ordenadas por tempo decrescente em complexidade logarítmica.
-
----
-
-## 7. Tecnologias Utilizadas
-
-| Componente | Tecnologia | Finalidade no Projeto |
-| :--- | :--- | :--- |
-| **Linguagem** | Python 3.11 | Core de desenvolvimento da API e Worker com tipagem estrita |
-| **API Framework** | FastAPI + Uvicorn | Endpoints assíncronos de alta performance e documentação OpenAPI nativa |
-| **Validacao de Dados** | Pydantic V2 | Serialização estrita, mascaramento de cartão e validação de contratos |
-| **Filas de Mensagens** | AWS SQS & DLQ | Buffer de mensagens assíncronas e garantia de desacoplamento elástico |
-| **Cache em Memoria** | Redis 7 (Alpine) | Blacklist de fail-fast, contadores de frequência e coordenadas geográficas |
-| **Banco de Dados** | PostgreSQL 15 | Banco relacional durável com suporte nativo a UUIDs e JSONB |
-| **Driver de Banco** | Psycopg2 (Nativo) | Pool thread-safe de alta performance com padrão DAO |
-| **Infraestrutura / IaC** | Terraform 1.5+ | Provisionamento declarativo de filas, timeouts e políticas de redrive |
-| **Simulador de Nuvem** | LocalStack 3.0 | Emulação local completa da API da AWS SQS |
-| **Containers** | Docker & Compose | Orquestração reproduzível com healthchecks e isolamento de rede |
-
----
-
-## 8. Como Executar o Projeto Localmente
+## 6. Como Executar em 1 Comando
 
 ### Pré-requisitos
-* [Docker](https://www.docker.com/) e Docker Compose instalados
-* [Python 3.11+](https://www.python.org/)
-* [Terraform](https://www.terraform.io/) ou `terraform-local` (`pip install terraform-local`)
+* [Docker](https://www.docker.com/) com Docker Compose
+* [Python 3.11+](https://www.python.org/) (para rodar testes/simulador localmente)
 
-### Passo 1: Clonar o Repositório e Configurar o Ambiente
+### Subir todo o ecossistema
 ```bash
-# Clone o repositorio
-git clone https://github.com/RafaCoelho33/financial_fraud_detection.git
-cd financial_fraud_detection
-
-# Configure o arquivo de variaveis de desenvolvimento
 cp .env.example .env.dev
-```
-
-### Passo 2: Inicializar os Containers
-Inicie o ecossistema completo (PostgreSQL, Redis, LocalStack, API e Worker):
-```bash
 docker compose -f docker-compose.dev.yml up -d --build
 ```
-*O PostgreSQL executa automaticamente o script de DDL (`01-schema.sql`) e seeds de teste (`02-seeds.sql`).*
+*(Ou simplesmente `make up`.)*
 
-### Passo 3: Provisionar a Fila SQS via Terraform
-No diretório `terraform/`, aplique o provisionamento no LocalStack:
+Ao subir:
+1. O **PostgreSQL** inicializa o schema e o usuário seed automaticamente.
+2. O **LocalStack** executa [init-sqs.sh](docker/localstack/init-sqs.sh) criando a fila principal e a DLQ com `RedrivePolicy` (espelhando o [terraform/main.tf](terraform/main.tf)) antes mesmo da API e do Worker iniciarem.
+3. O **Terraform** continua pronto em `terraform/` caso queira aplicar IaC manualmente (`make tf-apply`) ou apontar para a AWS real.
+
+### Rodar a demonstração completa (simulador de ataques)
 ```bash
-cd terraform
-tflocal init
-tflocal apply -auto-approve
-cd ..
+python scripts/simulate_traffic.py
 ```
+O script executa compra normal + replay idempotente (`Idempotency-Key`), revisão manual (valor alto e MCC de cripto), viagem impossível (São Paulo → Tóquio em 5 min), *Card Testing*, *Fraud Ring* no mesmo device, bloqueio/desbloqueio na Blacklist via API, confirma a persistência assíncrona no PostgreSQL e imprime `p50`/`p95`/`p99` de latência.
 
-### Passo 4: Executar os Testes Automatizados
-Valide a integridade do sistema rodando a suíte de testes:
+---
+
+## 7. Testes, Qualidade e Benchmark de Carga
+
 ```bash
-python -m unittest tests/test_api.py -v
+# Instalar dependências de desenvolvimento
+pip install -r requirements-dev.txt
+
+# Lint e formatação (Ruff)
+ruff check app tests scripts utils alembic
+ruff format --check app tests scripts utils alembic
+
+# Testes unitários rápidos (com fakeredis e relatório de cobertura)
+python -m pytest tests/unit -v --cov=app --cov-report=term-missing
+
+# Testes de integração End-to-End (sem mocks — exige Docker Compose rodando)
+python -m pytest tests/integration -v -m integration
+
+# Benchmark de carga com k6 (valida SLA p95 < 50ms)
+k6 run loadtest/k6_transactions.js
 ```
 
 ---
 
-## 9. Guia de Teste Pratico da API
+## 8. Observabilidade e Rastreabilidade
 
-### 1. Verificacao de Saude (`/health`)
-```bash
-curl -X GET http://localhost:8000/health
-```
-**Resposta Esperada:**
-```json
-{
-  "status": "healthy",
-  "services": {
-    "database": "connected"
-  }
-}
-```
-
-### 2. Envio de Transacao Financeira (`/v1/transaction`)
-Envie uma requisição simulando uma compra com cartão:
-```bash
-curl -X POST http://localhost:8000/v1/transaction   -H "Content-Type: application/json"   -d '{
-    "user_id": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
-    "amount": 250.75,
-    "currency": "BRL",
-    "timestamp": "2026-09-22T19:00:00Z",
-    "merchant": {
-      "id": "merch_supermarket",
-      "category_code": 5411
-    },
-    "device": {
-      "ip_address": "177.138.45.12",
-      "device_id": "device_mobile_android",
-      "location": {
-        "latitude": -23.5505,
-        "longitude": -46.6333,
-        "city": "Sao Paulo",
-        "country": "BR"
-      }
-    },
-    "payment": {
-      "method": "credit_card",
-      "card_number": "4111 2222 3333 4444"
-    }
-  }'
-```
-**Resposta Imediata da API (HTTP 202 Accepted):**
-```json
-{
-  "message": "Transação recebida e enviada para análise.",
-  "message_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "status": "PROCESSING"
-}
-```
-
-### 3. Inspecao dos Logs do Worker
-Acompanhe o processamento e auditoria em tempo real:
-```bash
-docker logs -f fraud_worker_dev
-```
-**Saída Profissional do Worker:**
-```text
-INFO:app.worker.consumer:Mensagem recebida da fila SQS [ID: a1b2c3d4-e5f6-7890-abcd-ef1234567890]
-INFO:app.worker.consumer:Transacao aprovada | Cartao: ****4444 | Valor: R$ 250.75 | Frequencia: 1/min
-INFO:app.worker.consumer:Transacao persistida no PostgreSQL [ID: c9bf9e57-1685-4c89-bafb-ff5af830be8a]
-INFO:app.worker.consumer:Mensagem removida da fila SQS com sucesso.
-```
+* **Logs estruturados em JSON:** tanto a API quanto o Worker emitem logs em JSON contendo `timestamp`, `level`, `logger`, `correlation_id`, `transaction_id`, `status` e `risk_score`.
+* **Correlation ID ponta a ponta:** o header `X-Correlation-ID` recebido (ou gerado) na API é devolvido ao cliente, anexado em `MessageAttributes` do SQS e restaurado no contexto de log do Worker ao gravar o lote no PostgreSQL.
+* **Métricas Prometheus (`/metrics`):** prontas para raspagem por Prometheus/Grafana sem precisar de bibliotecas pesadas.
 
 ---
 
-## 10. Estrutura do Repositorio
+## 9. Estrutura do Repositório
 
 ```text
 financial_fraud_detection/
+├── .github/workflows/ci.yml       # Pipeline CI (Ruff, Pytest + Coverage, Terraform, Docker)
+├── alembic/                       # Migrações versionadas em SQL puro (sem ORM em runtime)
+│   ├── env.py
+│   └── versions/
+│       ├── 001_initial_schema.py
+│       └── 002_add_risk_audit_and_partial_index.py
 ├── app/
 │   ├── core/
-│   │   ├── aws.py                 # Factory centralizada de clientes Boto3
-│   │   └── config.py              # Configuracoes tipadas via Pydantic-Settings
+│   │   ├── aws.py                 # Cliente SQS boto3 em cache com timeouts
+│   │   ├── config.py              # Settings tipadas (limiares dinâmicos, pepper, fail policy)
+│   │   ├── observability.py       # Logs JSON, Correlation ID e métricas Prometheus
+│   │   └── redis.py               # Pool Redis com timeouts curtos e healthcheck
 │   ├── db/
-│   │   ├── connection.py          # ThreadedConnectionPool do Psycopg2 & context managers
+│   │   ├── connection.py          # ThreadedConnectionPool (Psycopg2)
 │   │   └── dao/
-│   │       ├── base.py            # BaseDAO com execucao parametrizada de queries
-│   │       ├── transaction_dao.py # DAO de transacoes e buscas temporais
-│   │       └── user_dao.py        # DAO de usuarios com suporte a JSONB
+│   │       ├── base.py            # BaseDAO com execução SQL parametrizada
+│   │       └── transaction_dao.py # CTE atômica, batch execute_values e consultas de auditoria
+│   ├── routers/
+│   │   ├── blacklist.py           # Gestão da Blacklist (/v1/blacklist)
+│   │   ├── health.py              # Healthcheck real Redis + SQS + PostgreSQL
+│   │   └── transactions.py        # Ingestão idempotente + consulta de auditoria
 │   ├── schemas/
-│   │   └── transaction.py         # Schemas Pydantic com mascaramento e hashing SHA-256
+│   │   └── transaction.py         # Pydantic V2: HMAC-SHA256, Decimal, bounds geográficos
 │   ├── services/
-│   │   ├── geo.py                 # Formula de Haversine e calculo de viagem impossivel
-│   │   └── sqs.py                 # Publicacao sincronizada na fila do SQS
+│   │   ├── blacklist.py           # Operações de Blacklist no Redis
+│   │   ├── fraud_detector.py      # Orquestrador Redis (MGET + Sliding Window + state update)
+│   │   ├── geo.py                 # Haversine e detecção de viagem impossível (puro)
+│   │   ├── idempotency.py         # Cache de respostas por Idempotency-Key
+│   │   ├── rules.py               # Pipeline declarativo de 6 regras + Risk Score (0-100)
+│   │   └── sqs.py                 # Publicação SQS com correlation_id e healthcheck
 │   ├── worker/
-│   │   └── consumer.py            # Worker analitico com pipeline de regras antifraude
-│   └── main.py                    # Aplicacao FastAPI com endpoints /health e /v1/transaction
+│   │   └── consumer.py            # Consumo em lote, poison-pill fast-DLQ e graceful shutdown
+│   └── main.py                    # Entrypoint FastAPI + middleware + /metrics
 ├── docker/
-│   ├── Dockerfile.api             # Container otimizado para o servico FastAPI
-│   ├── Dockerfile.worker          # Container otimizado para o Worker de deteccao
-│   └── initdb/
-│       ├── 01-schema.sql          # DDL de criacao das tabelas e indices
-│       └── 02-seeds.sql           # Carga de teste para ambiente de desenvolvimento
-├── terraform/
-│   ├── providers.tf               # Configuracao do provider AWS com suporte a LocalStack
-│   ├── sqs.tf                     # Definicao declarativa da fila principal e DLQ
-│   ├── variables.tf               # Parametrizacao de ambiente e regioes
-│   └── outputs.tf                 # Exportacao de URLs e ARNs gerados
+│   ├── Dockerfile                 # Imagem compartilhada (API, Worker e CLI Alembic)
+│   ├── initdb/                    # DDL inicial + seed de desenvolvimento
+│   └── localstack/init-sqs.sh     # Provisionamento automático de fila + DLQ no LocalStack
+├── docs/adr/                      # Architecture Decision Records (ADRs 001 a 003)
+├── loadtest/k6_transactions.js    # Teste de carga reproduzível (SLA p95 < 50ms)
+├── scripts/simulate_traffic.py    # Simulador CLI de cenários normais e ataques
+├── terraform/main.tf              # IaC declarativa das filas SQS e DLQ
 ├── tests/
-│   ├── test_api.py                # Testes unitarios automatizados (unittest/pytest)
-│   └── test.json                  # Payload de referencia para testes manuais
-├── utils/
-│   └── peek_queue.py              # Utilitario para inspecao de mensagens na fila SQS
-├── docker-compose.dev.yml         # Orquestracao do ecossistema de desenvolvimento
-├── docker-compose.prod.yml        # Orquestracao para ambiente de producao
-├── requirements.txt               # Dependencias Python fixadas
-└── README.md                      # Documentacao tecnica do projeto
+│   ├── unit/                      # Testes unitários rápidos (regras, API, worker)
+│   └── integration/               # Testes E2E reais contra Postgres + Redis + LocalStack
+├── utils/peek_queue.py            # Utilitário CLI para inspecionar fila principal ou --dlq
+├── Makefile                       # Atalhos de 1 comando (up, test, migrate, simulate, lint)
+├── docker-compose.dev.yml         # Ecossistema local com healthchecks e YAML anchors
+└── pyproject.toml                 # Configuração Ruff e Pytest
 ```
 
 ---
 
-## 11. Autor & Contato
-
-Desenvolvido como projeto de engenharia de software de alta performance, focado em microsserviços, filas distribuídas de mensagens e segurança de dados financeiros.
+## 10. Autor & Contato
 
 * **GitHub**: [@RafaCoelho33](https://github.com/RafaCoelho33)
 * **LinkedIn**: [Rafael Coelho](https://www.linkedin.com/in/rafael-coelho-15383a241)

@@ -1,29 +1,26 @@
+from functools import lru_cache
+
 import boto3
-from typing import Optional
+from botocore.config import Config
+
 from app.core.config import settings
 
-class AWSClientFactory:
-    _session: Optional[boto3.Session] = None
 
-    @classmethod
-    def get_session(cls) -> boto3.Session:
-        if cls._session is None:
-            cls._session = boto3.Session(
-                region_name=settings.AWS_DEFAULT_REGION,
-                aws_access_key_id=settings.AWS_ACCESS_KEY_ID if settings.ENVIRONMENT in ("dev", "local", "test") else None,
-                aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY if settings.ENVIRONMENT in ("dev", "local", "test") else None,
-            )
-        return cls._session
-
-    @classmethod
-    def get_client(cls, service_name: str):
-        session = cls.get_session()
-        kwargs = {}
-        
-        if settings.ENVIRONMENT in ("dev", "local", "test") and settings.AWS_ENDPOINT_URL:
-            kwargs["endpoint_url"] = settings.AWS_ENDPOINT_URL
-            
-        return session.client(service_name, **kwargs)
-
+@lru_cache(maxsize=1)
 def get_sqs_client():
-    return AWSClientFactory.get_client("sqs")
+    """Retorna cliente boto3 SQS em cache com timeouts controlados."""
+    session = boto3.Session(
+        region_name=settings.AWS_DEFAULT_REGION,
+        aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
+        aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
+    )
+    client_kwargs: dict = {
+        "config": Config(
+            connect_timeout=2,
+            read_timeout=10,
+            retries={"max_attempts": 2, "mode": "standard"},
+        )
+    }
+    if settings.AWS_ENDPOINT_URL:
+        client_kwargs["endpoint_url"] = settings.AWS_ENDPOINT_URL
+    return session.client("sqs", **client_kwargs)

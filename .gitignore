@@ -1,10 +1,19 @@
-.env
-venv
-__pycache__/
-database_data.txt
-.gitignore
+# Environment & Secrets
 .env*
 !.env.example
+database_data.txt
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Terraform
 **/.terraform/
 *.tfstate
 *.tfstate.*
@@ -15,6 +24,3 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 *.exe
-**/.terraform/
-*.tfstate
-*.tfstate.*
