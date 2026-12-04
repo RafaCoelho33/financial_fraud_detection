@@ -4,13 +4,14 @@ COMPOSE = docker compose -f docker-compose.dev.yml
 
 up:
 	$(COMPOSE) up -d --build
+	$(MAKE) tf-apply
 
 down:
 	$(COMPOSE) down
 
 reset:
 	$(COMPOSE) down -v
-	$(COMPOSE) up -d --build
+	$(MAKE) up
 
 logs:
 	$(COMPOSE) logs -f api worker

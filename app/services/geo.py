@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 
 EARTH_RADIUS_KM = 6371.0
 
@@ -49,22 +49,12 @@ def calculate_haversine_distance(lat1: float, lon1: float, lat2: float, lon2: fl
 def check_impossible_travel(
     last_tx: dict[str, Any],
     current_tx: dict[str, Any],
-    max_kmh: float | None = None,
-    simultaneous_window_seconds: float | None = None,
-    simultaneous_max_distance_km: float | None = None,
+    cfg: Settings = settings,
 ) -> GeoCheckResult:
     """Detecta viagem impossível ou uso simultâneo distante (função pura)."""
-    max_speed = max_kmh if max_kmh is not None else settings.FRAUD_MAX_TRAVEL_SPEED_KMH
-    sim_window = (
-        simultaneous_window_seconds
-        if simultaneous_window_seconds is not None
-        else settings.FRAUD_SIMULTANEOUS_WINDOW_SECONDS
-    )
-    sim_max_dist = (
-        simultaneous_max_distance_km
-        if simultaneous_max_distance_km is not None
-        else settings.FRAUD_SIMULTANEOUS_MAX_DISTANCE_KM
-    )
+    max_speed = cfg.FRAUD_MAX_TRAVEL_SPEED_KMH
+    sim_window = cfg.FRAUD_SIMULTANEOUS_WINDOW_SECONDS
+    sim_max_dist = cfg.FRAUD_SIMULTANEOUS_MAX_DISTANCE_KM
 
     distance_km = calculate_haversine_distance(
         float(last_tx["latitude"]),

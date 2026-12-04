@@ -1,17 +1,10 @@
 import json
-import threading
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
-import pytest
-from pydantic import ValidationError
-
 from app.db.dao.transaction_dao import TransactionDAO
-from app.worker.consumer import (
-    persist_transaction_record,
-    process_message_batch,
-    wait_for_queue_url,
-)
+from app.schemas.transaction import UserTransactionsQuery
+from app.worker.consumer import process_message_batch
 
 
 def test_transaction_dao_create_handles_duplicate(make_tx_payload):
@@ -40,24 +33,7 @@ def test_transaction_dao_create_handles_duplicate(make_tx_payload):
     assert "ON CONFLICT (id) DO NOTHING" in sql_used
 
 
-def test_persist_single_record_valid_and_invalid(make_tx_payload):
-    payload = make_tx_payload()
-    with patch("app.worker.consumer.transaction_dao") as mock_dao:
-        mock_dao.create.return_value = {"id": payload["transaction_id"], "status": "REVIEW"}
-        saved = persist_transaction_record(
-            {**payload, "status": "REVIEW", "risk_score": 45, "reasons": ["Valor elevado"]}
-        )
-        assert saved["status"] == "REVIEW"
-        tx_arg = mock_dao.create.call_args[0][0]
-        assert tx_arg.risk_score == 45
-        assert tx_arg.reasons == ["Valor elevado"]
-        assert tx_arg.merchant.id == "merch_01"
-
-    with pytest.raises(ValidationError):
-        persist_transaction_record({**payload, "user_id": "invalid"})
-
-
-def test_process_message_batch_persists_valid_and_marks_poison_pill(make_tx_payload):
+def test_process_message_batch_persists_valid_and_skips_malformed(make_tx_payload):
     valid_body = {
         **make_tx_payload(),
         "status": "APPROVED",
@@ -92,11 +68,6 @@ def test_process_message_batch_persists_valid_and_marks_poison_pill(make_tx_payl
         QueueUrl="http://queue-url",
         Entries=[{"Id": "0", "ReceiptHandle": "rh-1"}],
     )
-    mock_sqs.change_message_visibility.assert_called_once_with(
-        QueueUrl="http://queue-url",
-        ReceiptHandle="rh-poison",
-        VisibilityTimeout=0,
-    )
 
 
 def test_process_message_batch_keeps_messages_on_transient_db_error(make_tx_payload):
@@ -112,12 +83,6 @@ def test_process_message_batch_keeps_messages_on_transient_db_error(make_tx_payl
 
     assert summary == {"persisted": 0, "poison": 0, "transient_errors": 1}
     mock_sqs.delete_message_batch.assert_not_called()
-
-
-def test_wait_for_queue_url_stops_cleanly_on_signal():
-    stop_event = threading.Event()
-    stop_event.set()
-    assert wait_for_queue_url("any-queue", stop_event) is None
 
 
 def test_transaction_dao_create_batch_deduplicates_users_in_single_tx(make_tx_payload):
@@ -168,10 +133,12 @@ def test_transaction_dao_list_by_user_with_status_filter():
     with patch("app.db.dao.transaction_dao.get_cursor", return_value=mock_cm):
         dao = TransactionDAO()
         total, items = dao.list_by_user(
-            user_id="a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
-            status="REJECTED",
-            limit=10,
-            offset=0,
+            UserTransactionsQuery(
+                user_id="a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+                status="REJECTED",
+                limit=10,
+                offset=0,
+            )
         )
 
     assert total == 1

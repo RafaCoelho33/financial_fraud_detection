@@ -79,13 +79,7 @@ def impossible_travel_rule(ctx: EvaluationContext, cfg: Settings) -> RuleHit | N
         "longitude": loc.longitude,
         "timestamp": ctx.transaction.timestamp,
     }
-    result = check_impossible_travel(
-        last_tx=ctx.last_tx,
-        current_tx=current_geo,
-        max_kmh=cfg.FRAUD_MAX_TRAVEL_SPEED_KMH,
-        simultaneous_window_seconds=cfg.FRAUD_SIMULTANEOUS_WINDOW_SECONDS,
-        simultaneous_max_distance_km=cfg.FRAUD_SIMULTANEOUS_MAX_DISTANCE_KM,
-    )
+    result = check_impossible_travel(last_tx=ctx.last_tx, current_tx=current_geo, cfg=cfg)
     if not result.is_impossible:
         return None
 

@@ -2,13 +2,12 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, HTTPException, Path, Query, status
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Header, HTTPException, Query, status
 from redis.exceptions import RedisError
 
 from app.core.observability import ObservabilityMiddleware, configure_logging
-from app.core.redis import check_redis_connection, close_redis_client
-from app.db.connection import DatabasePool, check_db_connection
+from app.core.redis import close_redis_client
+from app.db.connection import DatabasePool
 from app.db.dao.transaction_dao import TransactionDAO
 from app.schemas.transaction import (
     BlacklistCreateRequest,
@@ -19,11 +18,17 @@ from app.schemas.transaction import (
     TransactionResponse,
     TransactionSchema,
     TriggeredRuleSchema,
+    UserTransactionsQuery,
 )
-from app.services.blacklist import add_to_blacklist, get_blacklist_entry, remove_from_blacklist
+from app.services.blacklist import (
+    add_to_blacklist,
+    get_blacklist_entry,
+    remove_from_blacklist,
+    validate_card_hash,
+)
 from app.services.fraud_detector import evaluate_transaction
 from app.services.idempotency import get_idempotent_response, save_idempotent_response
-from app.services.sqs import check_sqs_connection, send_transaction_to_queue
+from app.services.sqs import send_transaction_to_queue
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -56,51 +61,17 @@ app = FastAPI(
 app.add_middleware(ObservabilityMiddleware)
 
 
-@app.get("/health", tags=["Health"])
+@app.get("/health")
 def health_check():
-    """Verifica conectividade com Redis, SQS e PostgreSQL.
-
-    - 200 healthy: todas as dependências conectadas.
-    - 200 degraded: apenas PostgreSQL fora (ingestão Write-Behind via Redis + SQS continua ativa).
-    - 503 unhealthy: Redis ou SQS indisponíveis (caminho crítico de ingestão comprometido).
-    """
-    redis_ok = check_redis_connection()
-    sqs_ok = check_sqs_connection()
-    db_ok = check_db_connection()
-
-    if redis_ok and sqs_ok and db_ok:
-        overall = "healthy"
-        http_status = status.HTTP_200_OK
-    elif redis_ok and sqs_ok:
-        overall = "degraded"
-        http_status = status.HTTP_200_OK
-    else:
-        overall = "unhealthy"
-        http_status = status.HTTP_503_SERVICE_UNAVAILABLE
-
-    return JSONResponse(
-        status_code=http_status,
-        content={
-            "status": overall,
-            "services": {
-                "redis": "connected" if redis_ok else "disconnected",
-                "sqs": "connected" if sqs_ok else "disconnected",
-                "database": "connected" if db_ok else "disconnected",
-            },
-        },
-    )
+    """Endpoint simples de disponibilidade da API."""
+    return {"status": "ok"}
 
 
-@app.post(
-    "/v1/transaction",
-    response_model=TransactionResponse,
-    status_code=status.HTTP_200_OK,
-    tags=["Transactions"],
-)
+@app.post("/v1/transaction")
 def receive_transaction(
     transaction: TransactionSchema,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-):
+) -> TransactionResponse:
     """Avalia risco em tempo real (Risk Score 0-100) e enfileira para persistência assíncrona."""
     if idempotency_key:
         cached = get_idempotent_response(idempotency_key)
@@ -169,13 +140,8 @@ def receive_transaction(
         ) from exc
 
 
-@app.get(
-    "/v1/transactions/{transaction_id}",
-    response_model=TransactionDetailResponse,
-    status_code=status.HTTP_200_OK,
-    tags=["Transactions"],
-)
-def get_transaction(transaction_id: uuid.UUID):
+@app.get("/v1/transactions/{transaction_id}")
+def get_transaction(transaction_id: uuid.UUID) -> TransactionDetailResponse:
     """Consulta uma transação persistida no PostgreSQL com trilha completa de auditoria."""
     record = transaction_dao.get_by_id(str(transaction_id))
     if not record:
@@ -186,49 +152,35 @@ def get_transaction(transaction_id: uuid.UUID):
     return TransactionDetailResponse(**record)
 
 
-@app.get(
-    "/v1/users/{user_id}/transactions",
-    response_model=PaginatedTransactionsResponse,
-    status_code=status.HTTP_200_OK,
-    tags=["Transactions"],
-)
+@app.get("/v1/users/{user_id}/transactions")
 def list_user_transactions(
     user_id: uuid.UUID,
     status_filter: DecisionStatus | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-):
+) -> PaginatedTransactionsResponse:
     """Lista o histórico paginado de transações de um usuário com filtro opcional por status."""
-    total, items = transaction_dao.list_by_user(
+    query = UserTransactionsQuery(
         user_id=str(user_id),
         status=status_filter,
         limit=limit,
         offset=offset,
     )
+    total, items = transaction_dao.list_by_user(query)
     return PaginatedTransactionsResponse(
-        user_id=str(user_id),
+        user_id=query.user_id,
         total=total,
-        limit=limit,
-        offset=offset,
+        limit=query.limit,
+        offset=query.offset,
         items=[TransactionDetailResponse(**row) for row in items],
     )
 
 
-@app.post(
-    "/v1/blacklist",
-    response_model=BlacklistStatusResponse,
-    status_code=status.HTTP_201_CREATED,
-    tags=["Blacklist"],
-)
-def create_blacklist_entry(payload: BlacklistCreateRequest):
+@app.post("/v1/blacklist", status_code=status.HTTP_201_CREATED)
+def create_blacklist_entry(payload: BlacklistCreateRequest) -> BlacklistStatusResponse:
     """Adiciona um cartão (por PAN ou HMAC hash) à blacklist preventiva no Redis."""
     try:
-        result = add_to_blacklist(
-            card_hash=payload.card_hash,
-            reason=payload.reason,
-            ttl_seconds=payload.ttl_seconds,
-        )
-        return BlacklistStatusResponse(**result)
+        return BlacklistStatusResponse(**add_to_blacklist(payload))
     except RedisError as exc:
         logger.error("Erro ao gravar blacklist no Redis: %s", exc)
         raise HTTPException(
@@ -237,17 +189,12 @@ def create_blacklist_entry(payload: BlacklistCreateRequest):
         ) from exc
 
 
-@app.get(
-    "/v1/blacklist/{card_hash}",
-    response_model=BlacklistStatusResponse,
-    status_code=status.HTTP_200_OK,
-    tags=["Blacklist"],
-)
-def read_blacklist_entry(card_hash: str = Path(..., min_length=64, max_length=64)):
+@app.get("/v1/blacklist/{card_hash}")
+def read_blacklist_entry(card_hash: str) -> BlacklistStatusResponse:
     """Consulta se um card_hash consta na blacklist preventiva."""
+    validate_card_hash(card_hash)
     try:
-        result = get_blacklist_entry(card_hash)
-        return BlacklistStatusResponse(**result)
+        return BlacklistStatusResponse(**get_blacklist_entry(card_hash))
     except RedisError as exc:
         logger.error("Erro ao consultar blacklist no Redis: %s", exc)
         raise HTTPException(
@@ -256,13 +203,10 @@ def read_blacklist_entry(card_hash: str = Path(..., min_length=64, max_length=64
         ) from exc
 
 
-@app.delete(
-    "/v1/blacklist/{card_hash}",
-    status_code=status.HTTP_200_OK,
-    tags=["Blacklist"],
-)
-def delete_blacklist_entry(card_hash: str = Path(..., min_length=64, max_length=64)):
+@app.delete("/v1/blacklist/{card_hash}")
+def delete_blacklist_entry(card_hash: str):
     """Remove um card_hash da blacklist preventiva."""
+    validate_card_hash(card_hash)
     try:
         removed = remove_from_blacklist(card_hash)
     except RedisError as exc:

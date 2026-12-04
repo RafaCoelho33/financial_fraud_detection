@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
+import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
@@ -12,47 +13,11 @@ from app.services import sqs as sqs_service
 client = TestClient(app)
 
 
-def test_health_check_states():
-    with (
-        patch("app.main.check_redis_connection", return_value=True),
-        patch("app.main.check_sqs_connection", return_value=True),
-        patch("app.main.check_db_connection", return_value=True),
-    ):
-        resp = client.get("/health")
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "healthy"
-
-    # Apenas DB fora -> 200 degraded (Write-Behind continua operando)
-    with (
-        patch("app.main.check_redis_connection", return_value=True),
-        patch("app.main.check_sqs_connection", return_value=True),
-        patch("app.main.check_db_connection", return_value=False),
-    ):
-        resp = client.get("/health")
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "degraded"
-        assert resp.json()["services"]["database"] == "disconnected"
-
-    # Redis ou SQS fora -> 503 unhealthy
-    with (
-        patch("app.main.check_redis_connection", return_value=False),
-        patch("app.main.check_sqs_connection", return_value=True),
-        patch("app.main.check_db_connection", return_value=True),
-    ):
-        resp = client.get("/health")
-        assert resp.status_code == 503
-        assert resp.json()["status"] == "unhealthy"
-
-
-def test_correlation_id_header():
-    with (
-        patch("app.main.check_redis_connection", return_value=True),
-        patch("app.main.check_db_connection", return_value=True),
-        patch("app.main.check_sqs_connection", return_value=True),
-    ):
-        resp = client.get("/health", headers={"X-Correlation-ID": "corr-test-123"})
-        assert resp.status_code == 200
-        assert resp.headers["X-Correlation-ID"] == "corr-test-123"
+def test_health_and_correlation_id_header():
+    resp = client.get("/health", headers={"X-Correlation-ID": "corr-test-123"})
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+    assert resp.headers["X-Correlation-ID"] == "corr-test-123"
 
 
 def test_transaction_approved_review_rejected_and_idempotency(fake_redis, make_tx_payload):
@@ -193,22 +158,30 @@ def test_api_sanitizes_500_and_validates_422(fake_redis, make_tx_payload):
         assert "SQS credentials leak" not in resp.json()["detail"]
 
 
-def test_sqs_get_queue_url_auto_creates_only_on_nonexistent_in_dev():
+def test_sqs_get_queue_url_caches_and_propagates_nonexistent_error():
     sqs_service.get_queue_url.cache_clear()
     mock_client = MagicMock()
+    mock_client.get_queue_url.return_value = {"QueueUrl": "http://localhost:4566/000000000000/q"}
+
+    with patch("app.services.sqs.get_sqs_client", return_value=mock_client):
+        url1 = sqs_service.get_queue_url()
+        url2 = sqs_service.get_queue_url()
+        assert url1 == "http://localhost:4566/000000000000/q"
+        assert url2 == url1
+        mock_client.get_queue_url.assert_called_once()
+        mock_client.create_queue.assert_not_called()
+
+    sqs_service.get_queue_url.cache_clear()
     non_existent = ClientError(
         {"Error": {"Code": "AWS.SimpleQueueService.NonExistentQueue", "Message": "Not found"}},
         "GetQueueUrl",
     )
     mock_client.get_queue_url.side_effect = non_existent
-    mock_client.create_queue.return_value = {"QueueUrl": "http://localhost:4566/000000000000/q"}
-
-    with patch("app.services.sqs.get_sqs_client", return_value=mock_client):
-        url1 = sqs_service.get_queue_url(allow_create=True)
-        url2 = sqs_service.get_queue_url(allow_create=True)
-        assert url1 == "http://localhost:4566/000000000000/q"
-        assert url2 == url1
-        mock_client.create_queue.assert_called_once()
+    with (
+        patch("app.services.sqs.get_sqs_client", return_value=mock_client),
+        pytest.raises(ClientError),
+    ):
+        sqs_service.get_queue_url()
 
     sqs_service.get_queue_url.cache_clear()
 

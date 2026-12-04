@@ -31,12 +31,3 @@ def close_redis_client() -> None:
         client.connection_pool.disconnect()
         get_redis_client.cache_clear()
         logger.info("Pool de conexoes Redis encerrado.")
-
-
-def check_redis_connection() -> bool:
-    """Verifica conectividade com o Redis via PING."""
-    try:
-        return bool(get_redis_client().ping())
-    except Exception as exc:
-        logger.error("Falha no healthcheck do Redis: %s", exc)
-        return False

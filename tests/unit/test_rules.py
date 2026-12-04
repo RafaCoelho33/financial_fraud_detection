@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from redis.exceptions import RedisError
 
 from app.core.config import Settings
-from app.schemas.transaction import TransactionSchema, hash_card_number
+from app.schemas.transaction import BlacklistCreateRequest, TransactionSchema, hash_card_number
 from app.services.blacklist import add_to_blacklist
 from app.services.fraud_detector import evaluate_transaction
 from app.services.geo import calculate_haversine_distance, check_impossible_travel
@@ -146,7 +146,7 @@ def test_evaluate_transaction_blacklist_fail_fast_and_corrupt_last_tx(fake_redis
         patch("app.services.blacklist.get_redis_client", return_value=fake_redis),
     ):
         _, card_hash = hash_card_number("1234 5678 9012 3456")
-        add_to_blacklist(card_hash, reason="Cartão clonado")
+        add_to_blacklist(BlacklistCreateRequest(card_hash=card_hash, reason="Cartão clonado"))
 
         tx = TransactionSchema(**make_tx_payload())
         res = evaluate_transaction(tx)

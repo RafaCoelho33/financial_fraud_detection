@@ -80,22 +80,27 @@ def _should_update_last_tx(last_tx: dict[str, Any] | None, current_ts_iso: str) 
 
 def _update_approved_state(
     redis_client: Any,
-    card_hash: str,
-    last_tx: dict[str, Any] | None,
-    card_stats: dict[str, Any] | None,
-    current_geo: dict[str, Any],
-    amount: float,
+    ctx: EvaluationContext,
     cfg: Settings,
 ) -> None:
     """Atualiza last_tx (sem sobrescrever eventos mais recentes) e média móvel em 1 RTT."""
-    prev_count = int((card_stats or {}).get("count", 0))
-    prev_avg = float((card_stats or {}).get("avg_amount", 0.0))
+    tx = ctx.transaction
+    card_hash = tx.payment.card_hash
+    loc = tx.device.location
+    current_geo = {
+        "latitude": loc.latitude,
+        "longitude": loc.longitude,
+        "timestamp": parse_timestamp(tx.timestamp).isoformat(),
+    }
+
+    prev_count = int((ctx.card_stats or {}).get("count", 0))
+    prev_avg = float((ctx.card_stats or {}).get("avg_amount", 0.0))
     new_count = prev_count + 1
-    new_avg = round(((prev_avg * prev_count) + amount) / new_count, 2)
+    new_avg = round(((prev_avg * prev_count) + float(tx.amount)) / new_count, 2)
 
     try:
         pipe = redis_client.pipeline(transaction=False)
-        if _should_update_last_tx(last_tx, current_geo["timestamp"]):
+        if _should_update_last_tx(ctx.last_tx, current_geo["timestamp"]):
             pipe.set(
                 f"last_tx:{card_hash}",
                 json.dumps(current_geo),
@@ -119,22 +124,6 @@ def evaluate_transaction(
     """Avalia uma transação em tempo real via Redis com Risk Score (0-100) e mínimo de RTTs."""
     card_hash = transaction.payment.card_hash
     tx_id = transaction.transaction_id
-
-    if not card_hash:
-        return EvaluationResult(
-            status="REJECTED",
-            is_valid=False,
-            risk_score=100,
-            blacklisted=False,
-            hits=[
-                RuleHit(
-                    code="MISSING_CARD_HASH",
-                    reason="Identificador de cartão (card_hash) não fornecido.",
-                    weight=100,
-                    short_circuit=True,
-                )
-            ],
-        )
 
     redis_client = get_redis_client()
     blacklist_key = f"blacklist:card:{card_hash}"
@@ -202,21 +191,7 @@ def evaluate_transaction(
 
     # RTT 3 (somente aprovadas): atualiza referência geográfica e estatísticas do cartão
     if result.status == "APPROVED":
-        loc = transaction.device.location
-        current_geo = {
-            "latitude": loc.latitude,
-            "longitude": loc.longitude,
-            "timestamp": parse_timestamp(transaction.timestamp).isoformat(),
-        }
-        _update_approved_state(
-            redis_client=redis_client,
-            card_hash=card_hash,
-            last_tx=last_tx,
-            card_stats=card_stats,
-            current_geo=current_geo,
-            amount=float(transaction.amount),
-            cfg=cfg,
-        )
+        _update_approved_state(redis_client, ctx, cfg)
         logger.info(
             "Transação aprovada",
             extra={

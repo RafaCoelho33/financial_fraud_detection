@@ -176,6 +176,13 @@ class TransactionDetailResponse(BaseModel):
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+class UserTransactionsQuery(BaseModel):
+    user_id: str
+    status: DecisionStatus | None = None
+    limit: int = Field(default=50, ge=1, le=200)
+    offset: int = Field(default=0, ge=0)
+
+
 class PaginatedTransactionsResponse(BaseModel):
     user_id: str
     total: int

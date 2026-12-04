@@ -5,7 +5,11 @@ from psycopg2.extras import Json, execute_values
 from pydantic import BaseModel
 
 from app.db.connection import get_cursor
-from app.schemas.transaction import TransactionDetailResponse, TransactionQueueMessage
+from app.schemas.transaction import (
+    TransactionDetailResponse,
+    TransactionQueueMessage,
+    UserTransactionsQuery,
+)
 
 FetchMode = Literal["none", "one", "all"]
 TransactionInput = TransactionDetailResponse | TransactionQueueMessage | dict[str, Any]
@@ -89,19 +93,17 @@ class TransactionDAO:
         sql = f"SELECT {_SELECT_SQL} FROM transactions WHERE id = %s;"
         return self._execute(sql, (str(transaction_id),), fetch="one")
 
-    def list_by_user(
-        self,
-        user_id: str,
-        status: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[int, list[dict[str, Any]]]:
+    def list_by_user(self, query: UserTransactionsQuery) -> tuple[int, list[dict[str, Any]]]:
         """Lista transações de um usuário (usa índice parcial em REVIEW/REJECTED)."""
         where_clauses = ["user_id = %(user_id)s"]
-        params: dict[str, Any] = {"user_id": str(user_id), "limit": limit, "offset": offset}
-        if status:
+        params: dict[str, Any] = {
+            "user_id": str(query.user_id),
+            "limit": query.limit,
+            "offset": query.offset,
+        }
+        if query.status:
             where_clauses.append("status = %(status)s")
-            params["status"] = status
+            params["status"] = query.status
 
         where_sql = " AND ".join(where_clauses)
         count_sql = f"SELECT COUNT(*) AS total FROM transactions WHERE {where_sql};"

@@ -61,7 +61,7 @@ def test_e2e_health_and_full_fraud_lifecycle():
         # 1. Health
         health = client.get("/health")
         assert health.status_code == 200
-        assert health.json()["status"] == "healthy"
+        assert health.json()["status"] == "ok"
 
         # 2. Transação aprovada + replay idempotente
         idem_key = f"e2e-idem-{uuid.uuid4()}"

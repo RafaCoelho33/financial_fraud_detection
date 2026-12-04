@@ -1,7 +1,6 @@
 import json
 import logging
-import signal
-import threading
+import time
 from typing import Any
 
 from pydantic import ValidationError
@@ -27,54 +26,6 @@ def _extract_correlation_id(msg: dict[str, Any]) -> str:
     attrs = msg.get("MessageAttributes") or {}
     corr_attr = attrs.get("correlation_id") or {}
     return corr_attr.get("StringValue") or "-"
-
-
-def wait_for_queue_url(queue_name: str, stop_event: threading.Event) -> str | None:
-    """Aguarda a fila SQS ficar disponível respeitando sinais de encerramento."""
-    while not stop_event.is_set():
-        try:
-            get_queue_url.cache_clear()
-            return get_queue_url(queue_name=queue_name, allow_create=False)
-        except Exception:
-            logger.info("Aguardando disponibilidade da fila SQS '%s'...", queue_name)
-            stop_event.wait(2.0)
-    return None
-
-
-def persist_transaction_record(message_body: dict[str, Any]) -> dict[str, Any]:
-    """Valida e persiste uma única mensagem de transação atomicamente (CTE)."""
-    tx = TransactionQueueMessage.model_validate(message_body)
-    saved_tx = transaction_dao.create(tx)
-    logger.info(
-        "Transação persistida no PostgreSQL",
-        extra={
-            "transaction_id": saved_tx.get("id"),
-            "status": tx.status,
-            "risk_score": tx.risk_score,
-            "duplicate": bool(saved_tx.get("duplicate", False)),
-        },
-    )
-    return saved_tx
-
-
-def _mark_poison_pill(
-    sqs_client: Any, queue_url: str, msg: dict[str, Any], error: Exception
-) -> None:
-    """Acelera o envio de mensagens malformadas para a DLQ sem esperar visibility timeout."""
-    msg_id = msg.get("MessageId")
-    logger.error(
-        "Mensagem malformada (poison pill) — erro permanente: %s",
-        error,
-        extra={"sqs_message_id": msg_id, "error_type": type(error).__name__},
-    )
-    try:
-        sqs_client.change_message_visibility(
-            QueueUrl=queue_url,
-            ReceiptHandle=msg["ReceiptHandle"],
-            VisibilityTimeout=0,
-        )
-    except Exception as exc:
-        logger.warning("Não foi possível ajustar visibility timeout (msg=%s): %s", msg_id, exc)
 
 
 def process_message_batch(
@@ -106,7 +57,11 @@ def process_message_batch(
             )
         except (json.JSONDecodeError, ValidationError, KeyError, TypeError) as exc:
             poison_count += 1
-            _mark_poison_pill(sqs_client, queue_url, msg, exc)
+            logger.error(
+                "Mensagem malformada ignorada: %s",
+                exc,
+                extra={"sqs_message_id": msg.get("MessageId"), "error_type": type(exc).__name__},
+            )
         finally:
             correlation_id_ctx.reset(token)
 
@@ -138,27 +93,15 @@ def process_message_batch(
 
 
 def start_worker() -> None:
-    """Consome mensagens SQS em lote até receber SIGINT/SIGTERM."""
-    stop_event = threading.Event()
-
-    def _handle_stop(signum, _frame):
-        logger.info("Sinal %s recebido. Encerrando worker com segurança...", signum)
-        stop_event.set()
-
-    signal.signal(signal.SIGINT, _handle_stop)
-    signal.signal(signal.SIGTERM, _handle_stop)
-
+    """Consome mensagens SQS em lote continuamente."""
     sqs_client = get_sqs_client()
     queue_name = settings.SQS_QUEUE_NAME
-    queue_url = wait_for_queue_url(queue_name, stop_event)
-    if not queue_url:
-        logger.info("Worker interrompido antes de conectar à fila SQS.")
-        return
+    queue_url = get_queue_url(queue_name=queue_name)
 
     logger.info("Worker de persistência em lote iniciado. Escutando fila SQS: %s", queue_name)
 
     try:
-        while not stop_event.is_set():
+        while True:
             try:
                 response = sqs_client.receive_message(
                     QueueUrl=queue_url,
@@ -170,10 +113,12 @@ def start_worker() -> None:
                 if messages:
                     result = process_message_batch(sqs_client, queue_url, messages)
                     if result["transient_errors"] > 0:
-                        stop_event.wait(1.0)
+                        time.sleep(1.0)
             except Exception as exc:
                 logger.error("Erro no ciclo do Worker SQS: %s", exc)
-                stop_event.wait(2.0)
+                time.sleep(2.0)
+    except KeyboardInterrupt:
+        logger.info("Worker interrompido.")
     finally:
         DatabasePool.close_pool()
 
