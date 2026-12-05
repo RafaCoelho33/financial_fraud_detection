@@ -63,25 +63,18 @@ def test_e2e_health_and_full_fraud_lifecycle():
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
 
-        # 2. Transação aprovada + replay idempotente
-        idem_key = f"e2e-idem-{uuid.uuid4()}"
+        # 2. Transação aprovada
         tx_ok = _tx_payload(user_id, card_num, timestamp=base_ts.isoformat())
         r1 = client.post(
             "/v1/transaction",
             json=tx_ok,
-            headers={"Idempotency-Key": idem_key, "X-Correlation-ID": "e2e-corr-1"},
+            headers={"X-Correlation-ID": "e2e-corr-1"},
         )
         assert r1.status_code == 200
         assert r1.headers["X-Correlation-ID"] == "e2e-corr-1"
         body1 = r1.json()
         assert body1["status"] == "APPROVED"
         assert body1["risk_score"] == 0
-        assert body1["idempotent_replay"] is False
-
-        r2 = client.post("/v1/transaction", json=tx_ok, headers={"Idempotency-Key": idem_key})
-        assert r2.status_code == 200
-        assert r2.json()["idempotent_replay"] is True
-        assert r2.json()["transaction_id"] == body1["transaction_id"]
 
         # 3. Viagem impossível (SP -> Tóquio em 5 minutos) -> REJECTED persistida com reasons
         tx_travel = _tx_payload(

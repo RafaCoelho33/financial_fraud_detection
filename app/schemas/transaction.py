@@ -122,7 +122,6 @@ class TransactionResponse(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     triggered_rules: list[TriggeredRuleSchema] = Field(default_factory=list)
     queue_message_id: str | None = None
-    idempotent_replay: bool = False
 
 
 class TransactionQueueMessage(TransactionSchema):

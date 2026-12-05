@@ -20,36 +20,25 @@ def test_health_and_correlation_id_header():
     assert resp.headers["X-Correlation-ID"] == "corr-test-123"
 
 
-def test_transaction_approved_review_rejected_and_idempotency(fake_redis, make_tx_payload):
+def test_transaction_approved_and_review(fake_redis, make_tx_payload):
     with (
         patch("app.services.fraud_detector.get_redis_client", return_value=fake_redis),
         patch("app.services.idempotency.get_redis_client", return_value=fake_redis),
         patch("app.main.send_transaction_to_queue", return_value="msg-sqs-1") as sqs,
     ):
         payload = make_tx_payload(amount=180.00)
-        resp1 = client.post(
-            "/v1/transaction",
-            json=payload,
-            headers={"Idempotency-Key": "idem-abc-1"},
-        )
+        resp1 = client.post("/v1/transaction", json=payload)
         assert resp1.status_code == 200
         body1 = resp1.json()
         assert body1["status"] == "APPROVED"
         assert body1["risk_score"] == 0
         assert body1["queue_message_id"] == "msg-sqs-1"
-        assert body1["idempotent_replay"] is False
         assert sqs.call_count == 1
 
-        # Retry com mesmo Idempotency-Key retorna do cache sem chamar SQS novamente
-        resp2 = client.post(
-            "/v1/transaction",
-            json=payload,
-            headers={"Idempotency-Key": "idem-abc-1"},
-        )
+        # Retry com o mesmo transaction_id retorna do cache sem chamar SQS novamente
+        resp2 = client.post("/v1/transaction", json=payload)
         assert resp2.status_code == 200
-        body2 = resp2.json()
-        assert body2["transaction_id"] == body1["transaction_id"]
-        assert body2["idempotent_replay"] is True
+        assert resp2.json() == body1
         assert sqs.call_count == 1
 
         # Valor alto dispara REVIEW com HTTP 200 e enfileira no SQS

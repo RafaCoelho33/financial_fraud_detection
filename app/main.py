@@ -1,7 +1,9 @@
+import json
 import logging
 import uuid
 
-from fastapi import FastAPI, Header, HTTPException, status
+from fastapi import FastAPI, HTTPException, status
+from pydantic import ValidationError
 from redis.exceptions import RedisError
 
 from app.core.observability import ObservabilityMiddleware, configure_logging
@@ -42,15 +44,19 @@ def health_check():
 
 
 @app.post("/v1/transaction")
-def receive_transaction(
-    transaction: schemas.TransactionSchema,
-    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-) -> schemas.TransactionResponse:
+def receive_transaction(payload: dict) -> schemas.TransactionResponse:
     """Avalia risco em tempo real (Risk Score 0-100) e enfileira para persistência assíncrona."""
-    if idempotency_key:
-        cached = IdempotencyService.get(idempotency_key)
-        if cached is not None:
-            return schemas.TransactionResponse(**cached)
+    try:
+        transaction = schemas.TransactionSchema.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=json.loads(exc.json()),
+        ) from exc
+
+    cached = IdempotencyService.get(transaction.transaction_id)
+    if cached is not None:
+        return schemas.TransactionResponse(**cached)
 
     try:
         eval_result = evaluate_transaction(transaction)
@@ -70,8 +76,7 @@ def receive_transaction(
                 triggered_rules=triggered_rules,
                 queue_message_id=None,
             )
-            if idempotency_key:
-                IdempotencyService.save(idempotency_key, response.model_dump(mode="json"))
+            IdempotencyService.save(transaction.transaction_id, response.model_dump(mode="json"))
             return response
 
         tx_payload = {
@@ -103,8 +108,7 @@ def receive_transaction(
             triggered_rules=triggered_rules,
             queue_message_id=message_id,
         )
-        if idempotency_key:
-            IdempotencyService.save(idempotency_key, response.model_dump(mode="json"))
+        IdempotencyService.save(transaction.transaction_id, response.model_dump(mode="json"))
         return response
     except Exception as exc:
         logger.exception("Erro interno no processamento da transação")
@@ -134,12 +138,18 @@ def list_user_transactions(user_id: uuid.UUID) -> list[schemas.TransactionDetail
 
 
 @app.post("/v1/blacklist", status_code=status.HTTP_201_CREATED)
-def create_blacklist_entry(
-    payload: schemas.BlacklistCreateRequest,
-) -> schemas.BlacklistStatusResponse:
+def create_blacklist_entry(payload: dict) -> schemas.BlacklistStatusResponse:
     """Adiciona um cartão (por PAN ou HMAC hash) à blacklist preventiva no Redis."""
     try:
-        return schemas.BlacklistStatusResponse(**BlacklistService.add(payload))
+        request_data = schemas.BlacklistCreateRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=json.loads(exc.json()),
+        ) from exc
+
+    try:
+        return schemas.BlacklistStatusResponse(**BlacklistService.add(request_data))
     except RedisError as exc:
         logger.error("Erro ao gravar blacklist no Redis: %s", exc)
         raise HTTPException(

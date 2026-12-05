@@ -46,8 +46,6 @@ class Settings(BaseSettings):
     FRAUD_AMOUNT_MULTIPLIER_THRESHOLD: float = 4.0
     FRAUD_HIGH_RISK_MCCS: str = "6051,7995,4829,6012"
     FRAUD_HIGH_RISK_MCC_MIN_AMOUNT: float = 500.0
-
-    # Janela de cache para respostas idempotentes (header Idempotency-Key)
     IDEMPOTENCY_TTL_SECONDS: int = 300
 
     model_config = SettingsConfigDict(

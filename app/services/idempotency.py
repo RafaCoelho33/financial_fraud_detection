@@ -12,31 +12,27 @@ logger = logging.getLogger(__name__)
 
 class IdempotencyService:
     @staticmethod
-    def _key(idempotency_key: str) -> str:
-        return f"idempotency:tx:{idempotency_key}"
+    def _key(transaction_id: str) -> str:
+        return f"idempotency:tx:{transaction_id}"
 
     @staticmethod
-    def get(idempotency_key: str) -> dict[str, Any] | None:
-        """Recupera uma resposta previamente processada para o mesmo Idempotency-Key."""
+    def get(transaction_id: str) -> dict[str, Any] | None:
+        """Recupera uma resposta previamente processada para o mesmo transaction_id."""
         try:
-            cached = get_redis_client().get(IdempotencyService._key(idempotency_key))
-            if not cached:
-                return None
-            payload = json.loads(cached)
-            payload["idempotent_replay"] = True
-            return payload
+            cached = get_redis_client().get(IdempotencyService._key(transaction_id))
+            return json.loads(cached) if cached else None
         except (RedisError, ValueError) as exc:
-            logger.warning("Falha ao ler cache de idempotência (%s): %s", idempotency_key, exc)
+            logger.warning("Falha ao ler cache de idempotência (%s): %s", transaction_id, exc)
             return None
 
     @staticmethod
-    def save(idempotency_key: str, response_payload: dict[str, Any]) -> None:
-        """Armazena resposta no Redis para proteger retries contra reavaliação duplicada."""
+    def save(transaction_id: str, response_payload: dict[str, Any]) -> None:
+        """Armazena resposta no Redis vinculada ao transaction_id para proteger retries."""
         try:
             get_redis_client().set(
-                IdempotencyService._key(idempotency_key),
+                IdempotencyService._key(transaction_id),
                 json.dumps(response_payload, default=str),
                 ex=settings.IDEMPOTENCY_TTL_SECONDS,
             )
         except RedisError as exc:
-            logger.warning("Falha ao salvar cache de idempotência (%s): %s", idempotency_key, exc)
+            logger.warning("Falha ao salvar cache de idempotência (%s): %s", transaction_id, exc)
