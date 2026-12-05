@@ -107,23 +107,6 @@ class TransactionSchema(BaseModel):
             raise ValueError(f"Campo '{info.field_name}' deve ser um UUID válido.") from exc
 
 
-class TriggeredRuleSchema(BaseModel):
-    code: str
-    reason: str
-    weight: int = Field(..., ge=0, le=100)
-
-
-class TransactionResponse(BaseModel):
-    transaction_id: str
-    status: DecisionStatus
-    is_valid: bool
-    risk_score: int = Field(..., ge=0, le=100)
-    message: str
-    reasons: list[str] = Field(default_factory=list)
-    triggered_rules: list[TriggeredRuleSchema] = Field(default_factory=list)
-    queue_message_id: str | None = None
-
-
 class TransactionQueueMessage(TransactionSchema):
     status: DecisionStatus = "APPROVED"
     is_valid: bool = True
@@ -190,11 +173,3 @@ class BlacklistCreateRequest(BaseModel):
         if not self.card_hash:
             raise ValueError("Informe card_number ou card_hash.")
         return self
-
-
-class BlacklistStatusResponse(BaseModel):
-    card_hash: str
-    blacklisted: bool
-    reason: str | None = None
-    created_at: str | None = None
-    ttl_seconds: int | None = None

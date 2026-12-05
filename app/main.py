@@ -38,13 +38,13 @@ app.add_middleware(ObservabilityMiddleware)
 
 
 @app.get("/health")
-def health_check():
+def health_check() -> dict:
     """Endpoint simples de disponibilidade da API."""
     return {"status": "ok"}
 
 
 @app.post("/v1/transaction")
-def receive_transaction(payload: dict) -> schemas.TransactionResponse:
+def receive_transaction(payload: dict) -> dict:
     """Avalia risco em tempo real (Risk Score 0-100) e enfileira para persistência assíncrona."""
     try:
         transaction = schemas.TransactionSchema.model_validate(payload)
@@ -56,27 +56,27 @@ def receive_transaction(payload: dict) -> schemas.TransactionResponse:
 
     cached = IdempotencyService.get(transaction.transaction_id)
     if cached is not None:
-        return schemas.TransactionResponse(**cached)
+        return cached
 
     try:
         eval_result = evaluate_transaction(transaction)
         triggered_rules = [
-            schemas.TriggeredRuleSchema(code=hit.code, reason=hit.reason, weight=hit.weight)
+            {"code": hit.code, "reason": hit.reason, "weight": hit.weight}
             for hit in eval_result.hits
         ]
 
         if eval_result.blacklisted:
-            response = schemas.TransactionResponse(
-                transaction_id=transaction.transaction_id,
-                status="REJECTED",
-                is_valid=False,
-                risk_score=eval_result.risk_score,
-                message="Transação rejeitada por bloqueio preventivo (blacklist).",
-                reasons=eval_result.reasons,
-                triggered_rules=triggered_rules,
-                queue_message_id=None,
-            )
-            IdempotencyService.save(transaction.transaction_id, response.model_dump(mode="json"))
+            response = {
+                "transaction_id": transaction.transaction_id,
+                "status": "REJECTED",
+                "is_valid": False,
+                "risk_score": eval_result.risk_score,
+                "message": "Transação rejeitada por bloqueio preventivo (blacklist).",
+                "reasons": eval_result.reasons,
+                "triggered_rules": triggered_rules,
+                "queue_message_id": None,
+            }
+            IdempotencyService.save(transaction.transaction_id, response)
             return response
 
         tx_payload = {
@@ -98,17 +98,17 @@ def receive_transaction(payload: dict) -> schemas.TransactionResponse:
             },
         )
 
-        response = schemas.TransactionResponse(
-            transaction_id=transaction.transaction_id,
-            status=eval_result.status,
-            is_valid=eval_result.is_valid,
-            risk_score=eval_result.risk_score,
-            message=_DECISION_MESSAGES[eval_result.status],
-            reasons=eval_result.reasons,
-            triggered_rules=triggered_rules,
-            queue_message_id=message_id,
-        )
-        IdempotencyService.save(transaction.transaction_id, response.model_dump(mode="json"))
+        response = {
+            "transaction_id": transaction.transaction_id,
+            "status": eval_result.status,
+            "is_valid": eval_result.is_valid,
+            "risk_score": eval_result.risk_score,
+            "message": _DECISION_MESSAGES[eval_result.status],
+            "reasons": eval_result.reasons,
+            "triggered_rules": triggered_rules,
+            "queue_message_id": message_id,
+        }
+        IdempotencyService.save(transaction.transaction_id, response)
         return response
     except Exception as exc:
         logger.exception("Erro interno no processamento da transação")
@@ -119,7 +119,7 @@ def receive_transaction(payload: dict) -> schemas.TransactionResponse:
 
 
 @app.get("/v1/transactions/{transaction_id}")
-def get_transaction(transaction_id: uuid.UUID) -> schemas.TransactionDetailResponse:
+def get_transaction(transaction_id: uuid.UUID) -> dict:
     """Consulta uma transação persistida no PostgreSQL com trilha completa de auditoria."""
     record = transaction_dao.get_by_id(str(transaction_id))
     if not record:
@@ -127,18 +127,17 @@ def get_transaction(transaction_id: uuid.UUID) -> schemas.TransactionDetailRespo
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Transação não encontrada.",
         )
-    return schemas.TransactionDetailResponse(**record)
+    return record
 
 
 @app.get("/v1/users/{user_id}/transactions")
-def list_user_transactions(user_id: uuid.UUID) -> list[schemas.TransactionDetailResponse]:
+def list_user_transactions(user_id: uuid.UUID) -> list[dict]:
     """Lista o histórico de transações de um usuário."""
-    items = transaction_dao.list_by_user(str(user_id))
-    return [schemas.TransactionDetailResponse(**row) for row in items]
+    return transaction_dao.list_by_user(str(user_id))
 
 
 @app.post("/v1/blacklist", status_code=status.HTTP_201_CREATED)
-def create_blacklist_entry(payload: dict) -> schemas.BlacklistStatusResponse:
+def create_blacklist_entry(payload: dict) -> dict:
     """Adiciona um cartão (por PAN ou HMAC hash) à blacklist preventiva no Redis."""
     try:
         request_data = schemas.BlacklistCreateRequest.model_validate(payload)
@@ -149,7 +148,7 @@ def create_blacklist_entry(payload: dict) -> schemas.BlacklistStatusResponse:
         ) from exc
 
     try:
-        return schemas.BlacklistStatusResponse(**BlacklistService.add(request_data))
+        return BlacklistService.add(request_data)
     except RedisError as exc:
         logger.error("Erro ao gravar blacklist no Redis: %s", exc)
         raise HTTPException(
@@ -159,11 +158,11 @@ def create_blacklist_entry(payload: dict) -> schemas.BlacklistStatusResponse:
 
 
 @app.get("/v1/blacklist/{card_hash}")
-def read_blacklist_entry(card_hash: str) -> schemas.BlacklistStatusResponse:
+def read_blacklist_entry(card_hash: str) -> dict:
     """Consulta se um card_hash consta na blacklist preventiva."""
     BlacklistService.validate_hash(card_hash)
     try:
-        return schemas.BlacklistStatusResponse(**BlacklistService.get(card_hash))
+        return BlacklistService.get(card_hash)
     except RedisError as exc:
         logger.error("Erro ao consultar blacklist no Redis: %s", exc)
         raise HTTPException(
@@ -173,7 +172,7 @@ def read_blacklist_entry(card_hash: str) -> schemas.BlacklistStatusResponse:
 
 
 @app.delete("/v1/blacklist/{card_hash}")
-def delete_blacklist_entry(card_hash: str):
+def delete_blacklist_entry(card_hash: str) -> dict:
     """Remove um card_hash da blacklist preventiva."""
     BlacklistService.validate_hash(card_hash)
     try:
