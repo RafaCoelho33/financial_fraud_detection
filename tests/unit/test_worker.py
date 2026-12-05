@@ -3,7 +3,6 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 from app.db.dao.transaction_dao import TransactionDAO
-from app.schemas.transaction import UserTransactionsQuery
 from app.worker.consumer import process_message_batch
 
 
@@ -123,24 +122,15 @@ def test_transaction_dao_create_batch_deduplicates_users_in_single_tx(make_tx_pa
     assert len(tx_rows) == 2
 
 
-def test_transaction_dao_list_by_user_with_status_filter():
+def test_transaction_dao_list_by_user():
     mock_cursor = MagicMock()
-    mock_cursor.fetchone.return_value = {"total": 1}
     mock_cursor.fetchall.return_value = [{"id": "tx-1", "status": "REJECTED"}]
     mock_cm = MagicMock()
     mock_cm.__enter__.return_value = mock_cursor
 
     with patch("app.db.dao.transaction_dao.get_cursor", return_value=mock_cm):
         dao = TransactionDAO()
-        total, items = dao.list_by_user(
-            UserTransactionsQuery(
-                user_id="a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
-                status="REJECTED",
-                limit=10,
-                offset=0,
-            )
-        )
+        items = dao.list_by_user("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
 
-    assert total == 1
     assert items == [{"id": "tx-1", "status": "REJECTED"}]
-    assert "status = %(status)s" in mock_cursor.execute.call_args_list[1][0][0]
+    assert "WHERE user_id = %s" in mock_cursor.execute.call_args[0][0]

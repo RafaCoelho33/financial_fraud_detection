@@ -5,11 +5,7 @@ from psycopg2.extras import Json, execute_values
 from pydantic import BaseModel
 
 from app.db.connection import get_cursor
-from app.schemas.transaction import (
-    TransactionDetailResponse,
-    TransactionQueueMessage,
-    UserTransactionsQuery,
-)
+from app.schemas.transaction import TransactionDetailResponse, TransactionQueueMessage
 
 FetchMode = Literal["none", "one", "all"]
 TransactionInput = TransactionDetailResponse | TransactionQueueMessage | dict[str, Any]
@@ -93,29 +89,7 @@ class TransactionDAO:
         sql = f"SELECT {_SELECT_SQL} FROM transactions WHERE id = %s;"
         return self._execute(sql, (str(transaction_id),), fetch="one")
 
-    def list_by_user(self, query: UserTransactionsQuery) -> tuple[int, list[dict[str, Any]]]:
-        """Lista transações de um usuário (usa índice parcial em REVIEW/REJECTED)."""
-        where_clauses = ["user_id = %(user_id)s"]
-        params: dict[str, Any] = {
-            "user_id": str(query.user_id),
-            "limit": query.limit,
-            "offset": query.offset,
-        }
-        if query.status:
-            where_clauses.append("status = %(status)s")
-            params["status"] = query.status
-
-        where_sql = " AND ".join(where_clauses)
-        count_sql = f"SELECT COUNT(*) AS total FROM transactions WHERE {where_sql};"
-        list_sql = (
-            f"SELECT {_SELECT_SQL} FROM transactions "
-            f"WHERE {where_sql} ORDER BY timestamp DESC LIMIT %(limit)s OFFSET %(offset)s;"
-        )
-
-        with get_cursor() as cursor:
-            cursor.execute(count_sql, params)
-            total_row = cursor.fetchone()
-            total = int(total_row["total"]) if total_row else 0
-
-            cursor.execute(list_sql, params)
-            return total, [dict(row) for row in cursor.fetchall()]
+    def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
+        """Lista todas as transações de um usuário ordenadas da mais recente para a mais antiga."""
+        sql = f"SELECT {_SELECT_SQL} FROM transactions WHERE user_id = %s ORDER BY timestamp DESC;"
+        return self._execute(sql, (str(user_id),), fetch="all")

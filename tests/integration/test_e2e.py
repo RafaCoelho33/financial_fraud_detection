@@ -113,11 +113,9 @@ def test_e2e_health_and_full_fraud_lifecycle():
         assert persisted_rej["risk_score"] >= 80
         assert len(persisted_rej["reasons"]) >= 1
 
-        user_rejected = client.get(
-            f"/v1/users/{user_id}/transactions", params={"status": "REJECTED"}
-        )
-        assert user_rejected.status_code == 200
-        assert user_rejected.json()["total"] >= 1
+        user_txs = client.get(f"/v1/users/{user_id}/transactions")
+        assert user_txs.status_code == 200
+        assert len(user_txs.json()) >= 1
 
         # 5. Blacklist via API (fail-fast sem enfileirar)
         bl_card = f"4999 8888 {suffix[:4]} {suffix[4:]}"

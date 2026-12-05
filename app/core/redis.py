@@ -1,11 +1,8 @@
-import logging
 from functools import lru_cache
 
 import redis
 
 from app.core.config import settings
-
-logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -21,13 +18,3 @@ def get_redis_client() -> redis.Redis:
         decode_responses=True,
     )
     return redis.Redis(connection_pool=pool)
-
-
-def close_redis_client() -> None:
-    """Fecha conexoes abertas no pool Redis e limpa o cache do singleton."""
-    if get_redis_client.cache_info().currsize > 0:
-        client = get_redis_client()
-        client.close()
-        client.connection_pool.disconnect()
-        get_redis_client.cache_clear()
-        logger.info("Pool de conexoes Redis encerrado.")

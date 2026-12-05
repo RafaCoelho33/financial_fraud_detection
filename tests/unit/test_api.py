@@ -125,17 +125,17 @@ def test_transaction_audit_query_endpoints():
         patch("app.main.transaction_dao.get_by_id", return_value=sample_row),
         patch(
             "app.main.transaction_dao.list_by_user",
-            return_value=(1, [sample_row]),
+            return_value=[sample_row],
         ),
     ):
         resp_one = client.get(f"/v1/transactions/{tx_id}")
         assert resp_one.status_code == 200
         assert resp_one.json()["risk_score"] == 85
 
-        resp_list = client.get(f"/v1/users/{user_id}/transactions", params={"status": "REJECTED"})
+        resp_list = client.get(f"/v1/users/{user_id}/transactions")
         assert resp_list.status_code == 200
-        assert resp_list.json()["total"] == 1
-        assert resp_list.json()["items"][0]["id"] == tx_id
+        assert len(resp_list.json()) == 1
+        assert resp_list.json()[0]["id"] == tx_id
 
     with patch("app.main.transaction_dao.get_by_id", return_value=None):
         resp_missing = client.get(f"/v1/transactions/{uuid.uuid4()}")

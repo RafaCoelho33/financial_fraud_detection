@@ -176,21 +176,6 @@ class TransactionDetailResponse(BaseModel):
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
-class UserTransactionsQuery(BaseModel):
-    user_id: str
-    status: DecisionStatus | None = None
-    limit: int = Field(default=50, ge=1, le=200)
-    offset: int = Field(default=0, ge=0)
-
-
-class PaginatedTransactionsResponse(BaseModel):
-    user_id: str
-    total: int
-    limit: int
-    offset: int
-    items: list[TransactionDetailResponse]
-
-
 class BlacklistCreateRequest(BaseModel):
     card_number: str | None = Field(None, description="PAN bruto (será convertido via HMAC-SHA256)")
     card_hash: str | None = Field(None, min_length=64, max_length=64)
